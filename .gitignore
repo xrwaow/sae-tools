@@ -1,0 +1,8 @@
+.venv
+wandb/
+__pycache__/
+misc/
+*.pt
+*.json
+report*
+*/
