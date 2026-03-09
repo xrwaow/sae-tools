@@ -1,41 +1,65 @@
 # SAE Inference API
 
-HTTP API for SAE feature analysis and steered generation.
+Compact reference for the HTTP API in `api_sae.py` and the CLI client in `search_features.py`.
 
-## Quick Start
+This file is optimized for LLM reading: short sections, stable naming, minimal prose, and only behavior that exists in code.
+
+## What This Serves
+
+The server loads one language model and one sparse autoencoder, then exposes:
+
+- feature analysis on input text
+- feature-context inspection inside text spans
+- single-feature and multi-feature steering
+- batched steering and scale sweeps
+- feature similarity and text contrast tools
+
+## Start The Server
 
 ```bash
 uv run python api_sae.py -c sae_L12_resid_post_final_01.pt
 uv run python api_sae.py -c sae_L12_resid_post_final_01.pt --port 8000 --device cuda
 ```
 
-### CLI Options
+Server CLI:
 
+```text
+-c, --checkpoint   required SAE checkpoint (.pt)
+--host             bind host, default 0.0.0.0
+--port             bind port, default 8000
+-d, --device       torch device, default cuda
 ```
---checkpoint, -c   SAE checkpoint file (.pt) [required]
---host             Bind address (default: 0.0.0.0)
---port             Port (default: 8000)
---device, -d       Device (default: cuda)
-```
 
-## Common Parameters
+## Common Semantics
 
-**`use_chat_template`** (default `false`) — wraps the input as `role: user` in the model's chat template before processing. When `false`, the text is passed to the model as raw string. Use this when you want the model to process the input as a chat turn rather than as a continuation of plain text.
+- Base URL: `http://localhost:8000`
+- Feature indices must be in `[0, d_sae)`.
+- `use_chat_template=false` means the input string is sent raw.
+- `use_chat_template=true` means the input is wrapped as one user message via the model tokenizer chat template.
+- Steering uses normalized SAE decoder rows as residual-stream directions.
+- Batched generation is serialized with a GPU lock to avoid concurrent GPU use.
+- `temperature=0` disables sampling; otherwise sampling uses `temperature` and usually `top_p`.
 
 ## Recommended Workflow
 
-0. **Establish a baseline** — run `/analyze` on a neutral prompt (e.g. `"The following is a response:"`) to identify features that are always-on during normal generation. These are likely structural/positional and should be treated skeptically as concept candidates even if they fire on your target text. Use `POST /baseline_features` to cache this result and automatically subtract it from subsequent `/analyze` and `/contrast` outputs.
+1. Use `/analyze` or `/analyze_batch` to find candidate features for a text.
+2. Use `/top_activating`, `/feature_activations`, and `/feature_context` to understand what a feature is doing.
+3. Use `/steer_multi/scan_individual` to sweep one or more candidate features across negative and positive scales.
+4. Use `/steer_batch` when you want many features tested at one fixed scale.
+5. Use `/contrast` and `/feature_similarity` for comparison and neighbor lookup.
 
-1. **Understand a feature** — `/top_activating` to see what vocab tokens align with a feature's decoder direction, `/feature_activations` to check specific features on specific texts.
-2. **Sweep scales** — `/steer_multi/scan` (all features together) or `/steer_multi/scan_individual` (each feature independently) to find the right scale. Always include `scan_min: 0.0` to capture the unsteered baseline in the same response — seeing default behavior alongside steered output often reveals whether a feature is causing a change or just amplifying one that's already there. If a feature produces nearly identical output at scale 0 and scale 3, it is likely always-active and saturated — test with negative scale instead. **These replace manual shell loops** — use them instead of calling `/steer` in a loop.
-3. **Bulk scan** — `/steer_batch` for throughput when testing many features at one scale.
-4. **Analyze & contrast** — `/analyze`, `/contrast`, `/feature_similarity` for interpretability.
+Practical note:
 
-## Endpoints
+- Include `0.0` in scale sweeps when possible so the baseline appears in the same result set.
+- If a feature looks saturated at positive scales, test negative scales.
 
-### GET /info
+## Endpoint Index
 
-Returns model and SAE configuration.
+### `GET /info`
+
+Returns model and SAE metadata.
+
+Response shape:
 
 ```json
 {
@@ -49,11 +73,12 @@ Returns model and SAE configuration.
 }
 ```
 
-### POST /analyze
+### `POST /analyze`
 
-Run SAE on input text, return per-token feature activations.
+Run SAE on one text and return per-token feature activity.
 
 Request:
+
 ```json
 {
   "text": "The Golden Gate Bridge is beautiful",
@@ -64,14 +89,17 @@ Request:
 ```
 
 Response fields:
-- `tokens` — tokenized input
-- `num_tokens`, `avg_l0`, `avg_cos_sim`, `avg_recon_loss` — summary stats
-- `per_token[]` — each token's `position`, `token`, `token_id`, `l0`, `cos_sim`, `recon_loss`, `top_features[{index, activation}]`
-- `feature_positions` — (only when `token_positions: true`) map of feature_id → list of `{position, token, activation}` sorted by activation descending. Shows which token positions fired most strongly per feature.
 
-### POST /analyze_batch
+- `tokens`, `num_tokens`
+- `avg_l0`, `avg_cos_sim`, `avg_recon_loss`
+- `per_token[]` with `position`, `token`, `token_id`, `l0`, `cos_sim`, `recon_loss`, `top_features[]`
+- optional `feature_positions` when `token_positions=true`
 
-Analyze multiple texts in one HTTP call. Same as `/analyze` but batched.
+### `POST /analyze_batch`
+
+Same as `/analyze`, but for multiple texts in one call.
+
+Request:
 
 ```json
 {
@@ -81,11 +109,13 @@ Analyze multiple texts in one HTTP call. Same as `/analyze` but batched.
 }
 ```
 
-Returns array of AnalyzeResponse objects.
+Response: array of analyze results.
 
-### POST /feature_activations
+### `POST /feature_activations`
 
-Lightweight endpoint: check specific feature activations on a specific text. Much faster than running full `/analyze` and grepping the results when you already know which features you care about.
+Return activation summaries for specific features on one text.
+
+Request:
 
 ```json
 {
@@ -95,35 +125,41 @@ Lightweight endpoint: check specific feature activations on a specific text. Muc
 }
 ```
 
-Response:
+Response fields per requested feature:
+
+- `total_activation`
+- `max_activation`
+- `firing_tokens`
+- `tokens[]` sorted by activation descending
+
+### `POST /feature_context`
+
+Inspect where one feature fires within a single text.
+
+Request:
+
 ```json
 {
-  "text": "The Golden Gate Bridge is beautiful",
-  "tokens": ["The", " Golden", " Gate", " Bridge", ...],
-  "num_tokens": 7,
-  "features": {
-    "7729": {
-      "total_activation": 3.21,
-      "max_activation": 1.85,
-      "firing_tokens": 3,
-      "tokens": [
-        {"position": 1, "token": " Golden", "activation": 1.85},
-        {"position": 2, "token": " Gate", "activation": 0.92}
-      ]
-    }
-  }
+  "text": "function thisFunction crashes() { undefinedVariable(); }",
+  "feature": 5196,
+  "threshold": 0.1,
+  "window": 10,
+  "max_contexts": 8,
+  "use_chat_template": false
 }
 ```
 
-### POST /top_activating
+Response fields:
 
-Find which vocabulary tokens most align with a feature's decoder direction (logit-lens view). Useful for understanding what a feature represents without needing to steer and observe output.
+- `total_activation`, `max_activation`, `firing_tokens`
+- `contexts[]`, each with `position`, `token`, `activation`, `start`, `end`, `snippet`, `tokens[]`
+- each context token has `position`, `token`, `activation`, `fires`
 
-This is also exposed in the CLI as the `top_activating` mode:
+### `POST /top_activating`
 
-```bash
-uv run python search_features.py top_activating --feature 7729 --top-k 50
-```
+Logit-lens style view of a feature direction against token embeddings.
+
+Request:
 
 ```json
 {
@@ -132,26 +168,18 @@ uv run python search_features.py top_activating --feature 7729 --top-k 50
 }
 ```
 
-Response:
-```json
-{
-  "feature": 7729,
-  "top_tokens": [
-    {"token_id": 1234, "token": "bridge", "score": 0.312},
-    {"token_id": 5678, "token": "golden", "score": 0.287}
-  ],
-  "bottom_tokens": [
-    {"token_id": 9999, "token": "...", "score": -0.198}
-  ]
-}
-```
+Response fields:
 
-`top_tokens` — tokens whose embeddings have highest cosine similarity with the feature direction.
-`bottom_tokens` — tokens with lowest cosine similarity (anti-aligned with the feature).
+- `top_tokens[]`: most aligned tokens
+- `bottom_tokens[]`: most anti-aligned tokens
 
-### POST /steer
+Each entry has `token_id`, `token`, `score`.
 
-Generate text with a single SAE feature direction scaled into the residual stream.
+### `POST /steer`
+
+Generate with one steered feature.
+
+Request:
 
 ```json
 {
@@ -165,11 +193,13 @@ Generate text with a single SAE feature direction scaled into the residual strea
 }
 ```
 
-Response: `{prompt, generated, full_text, feature, scale}`
+Response: `prompt`, `generated`, `full_text`, `feature`, `scale`
 
-### POST /steer_multi
+### `POST /steer_multi`
 
-Steer with multiple features simultaneously, each with its own scale.
+Generate with multiple features applied at once.
+
+Request:
 
 ```json
 {
@@ -177,17 +207,23 @@ Steer with multiple features simultaneously, each with its own scale.
   "features": {"123": 3.0, "456": -2.0},
   "max_new_tokens": 64,
   "temperature": 0.7,
+  "top_p": 0.9,
   "use_chat_template": false
 }
 ```
 
-Response: `{prompt, generated, full_text, features}`
+Response: `prompt`, `generated`, `full_text`, `features`
 
-### POST /steer_multi/scan
+### `POST /steer_multi/scan`
 
-> **Preferred method for sweeping scales.** Replaces manual shell loops — one call sweeps a multiplier across all features from `scan_min` to `scan_max`.
+Sweep a shared multiplier over a fixed multi-feature recipe.
 
-Each step multiplies all feature scales by the same multiplier.
+Meaning:
+
+- request `features` is a base map of feature to scale
+- each sweep step multiplies all base scales by one `scale_multiplier`
+
+Request:
 
 ```json
 {
@@ -198,26 +234,18 @@ Each step multiplies all feature scales by the same multiplier.
   "scan_steps": 11,
   "max_new_tokens": 64,
   "temperature": 0.7,
+  "top_p": 0.9,
   "use_chat_template": false
 }
 ```
 
-Response:
-```json
-{
-  "prompt": "Today I want to talk about",
-  "features": {"123": 3.0, "456": -2.0},
-  "sweep": [
-    {"scale_multiplier": -5.0, "generated": "..."},
-    {"scale_multiplier": -4.0, "generated": "..."},
-    {"scale_multiplier": 5.0, "generated": "..."}
-  ]
-}
-```
+Response: `prompt`, `features`, `sweep[]` where each item has `scale_multiplier`, `generated`
 
-### POST /steer_multi/scan_individual
+### `POST /steer_multi/scan_individual`
 
-Like `/steer_multi/scan`, but sweeps each feature **independently** — keeping all other features at scale 0. Returns per-feature sweep results. GPU-batched: all features at the same scale step run in one `model.generate()` call.
+Sweep each feature independently while all other features stay off.
+
+Request:
 
 ```json
 {
@@ -228,28 +256,20 @@ Like `/steer_multi/scan`, but sweeps each feature **independently** — keeping 
   "scan_steps": 11,
   "max_new_tokens": 64,
   "temperature": 0.7,
+  "top_p": 0.9,
   "use_chat_template": false
 }
 ```
 
-Response:
-```json
-{
-  "prompt": "Today I want to talk about",
-  "features": [123, 456, 789],
-  "per_feature": {
-    "123": [
-      {"scale": -5.0, "generated": "..."},
-      {"scale": 5.0, "generated": "..."}
-    ],
-    "456": [...]
-  }
-}
-```
+Response: `prompt`, `features`, `per_feature`
 
-### POST /steer_batch
+`per_feature[feature_id]` is a list of `{scale, generated}`.
 
-Batch-steer with many features in one call. Uses true GPU-batched generation — all features are processed in parallel via `model.generate()` with batch dimension, not sequentially.
+### `POST /steer_batch`
+
+Run many single-feature steering jobs in one API call at a shared scale.
+
+Request:
 
 ```json
 {
@@ -258,27 +278,18 @@ Batch-steer with many features in one call. Uses true GPU-batched generation —
   "scale": 2.0,
   "max_new_tokens": 64,
   "temperature": 0.7,
+  "top_p": 0.9,
   "use_chat_template": false
 }
 ```
 
-Response:
-```json
-{
-  "prompt": "Today I want to talk about",
-  "scale": 2.0,
-  "results": [
-    {"feature": 0, "generated": "..."},
-    {"feature": 1, "generated": "..."}
-  ]
-}
-```
+Response: `prompt`, `scale`, `results[]` where each item has `feature`, `generated`
 
-Requests with more features than `GPU_BATCH` (default 128) are automatically sub-batched on the GPU.
+### `POST /feature_similarity`
 
-### POST /feature_similarity
+Nearest neighbors in normalized decoder-direction cosine space.
 
-Find the N nearest neighbors of a feature in W_dec cosine space. Uses the pre-cached normalized decoder directions, so this is essentially instant.
+Request:
 
 ```json
 {
@@ -287,20 +298,13 @@ Find the N nearest neighbors of a feature in W_dec cosine space. Uses the pre-ca
 }
 ```
 
-Response:
-```json
-{
-  "feature": 123,
-  "neighbors": [
-    {"feature": 456, "cosine_similarity": 0.89123},
-    {"feature": 789, "cosine_similarity": 0.85012}
-  ]
-}
-```
+Response: `feature`, `neighbors[]` where each item has `feature`, `cosine_similarity`
 
-### POST /contrast
+### `POST /contrast`
 
-Run analyze on two texts and return the diff — features that activate on A but not B, B but not A, and shared.
+Compare features activated by text A vs text B.
+
+Request:
 
 ```json
 {
@@ -312,125 +316,215 @@ Run analyze on two texts and return the diff — features that activate on A but
 }
 ```
 
-Response:
-```json
-{
-  "text_a": "Great question! ...",
-  "text_b": "I disagree ...",
-  "a_only": [{"feature": 123, "activation": 1.234}],
-  "b_only": [{"feature": 456, "activation": 0.987}],
-  "shared": [{"feature": 789, "activation_a": 1.1, "activation_b": 0.8}]
-}
+Response fields:
+
+- `a_only[]` with `feature`, `activation`
+- `b_only[]` with `feature`, `activation`
+- `shared[]` with `feature`, `activation_a`, `activation_b`
+
+## Performance Notes
+
+- `api_sae.py` precomputes normalized decoder directions once at startup.
+- `/steer_batch` and `/steer_multi/scan_individual` use true GPU batch generation.
+- Requests larger than internal `GPU_BATCH` are sub-batched automatically.
+- `GPU_BATCH` is currently `512` in the server code.
+
+## CLI Client: `search_features.py`
+
+The companion CLI calls the HTTP API and adds:
+
+- terminal-friendly formatting
+- optional markdown export for one-off commands
+- project-mode batching and combined `.md` output
+
+Supported modes:
+
+- `steer`
+- `keyword`
+- `analyze`
+- `sweep`
+- `pipeline`
+- `compare`
+- `cluster`
+- `feature_similarity`
+- `contrast`
+- `scan_individual`
+- `top_activating`
+- `feature_activations`
+- `feature_context`
+
+Recommended habit:
+
+- use `--project` whenever you want results you may revisit later
+- set `--output <name>.md` on project runs so the canonical markdown file has a stable name
+
+### Common CLI Flags
+
+These are shared by many subcommands:
+
+```text
+--md                  write markdown to a default .md file when --project is not used
+-o, --output          write markdown to an explicit file path when --project is not used
+--scale               steering scale, default 2.0
+--temp                sampling temperature, default 0.7
+--max-tokens          max generated tokens, default 64
+-b, --batch-size      features per /steer_batch call, default 512
 ```
 
-Each section is sorted by activation (descending). `threshold` controls the minimum activation to count a feature as firing (default 0.0).
+Important distinction:
 
-## Performance
+- without `--project`, output goes to the terminal by default; `--md` or `--output` additionally writes a markdown file
+- with `--project`, the CLI writes one canonical markdown file into the project folder; prefer `--output <name>.md` to name that file explicitly
 
-- **Batched generation**: `/steer_batch` runs one `model.generate()` per GPU sub-batch instead of one per feature. For a batch of 128 features, this is ~50-100x faster than sequential generation.
-- **Pre-cached decoder directions**: Normalized `W_dec` rows are computed once at startup — no per-request normalization.
-- **GPU lock**: Prevents concurrent GPU access for predictable throughput.
-- **GPU_BATCH** (default 128): Controls max features per `model.generate()` call. Lower if you hit OOM, raise if you have VRAM headroom.
+Project-level flags:
 
-## Diagnostics
+```text
+--project             create or reuse a project folder and write one canonical markdown file there
+-o, --output          name of that project markdown file; recommended for project runs
+```
 
-- **Pipeline returning 0 hits**: When `search_features.py pipeline` finds no keyword matches, it now prints diagnostic info: how many candidate features were found by analyze, how many were steered, and the steered output samples. A 0-hit result with many candidates usually means the keywords are too narrow or `use_chat_template` is needed. Check `--words` spelling and try adding `use_chat_template` to the query or prompts.
+Filename behavior:
 
-## search_features.py Client
+- if the target markdown file already exists, the CLI will write `_1`, `_2`, and so on instead of overwriting it
+- this applies to both normal `--output` writes and project-mode output files
 
-The companion CLI tool sends batched requests to this API:
+### `--use-chat-template`
 
-Supported modes include: `steer`, `keyword`, `analyze`, `sweep`, `pipeline`, `cluster`, `similarity`, `contrast`, `scan_individual`, `top_activating`, and `feature_activations`.
+The current CLI exposes `--use-chat-template` only for these modes:
+
+- `steer`
+- `scan_individual`
+- `feature_activations`
+- `feature_context`
+
+Examples:
 
 ```bash
-# steer a single feature
-uv run python search_features.py steer --feature 5196 --scale 2.0 \
-  --prompt "Tell me about yourself." --use-chat-template
+uv run python search_features.py steer --feature 5196 --scale 2.0 --prompt "Tell me about yourself." --use-chat-template
+uv run python search_features.py scan_individual --features 5196,7729 --prompt "Tell me about yourself." --scan-min -3 --scan-max 3 --scan-steps 7 --use-chat-template
+uv run python search_features.py feature_activations --text "Tell me about yourself." --features 5196,7729 --use-chat-template
+uv run python search_features.py feature_context --feature 5196 --text "Tell me about yourself." --threshold 0.1 --use-chat-template
+```
 
-# inspect tokens aligned with a feature direction
-uv run python search_features.py top_activating --feature 7729 --top-k 50
+### Mode Examples
 
-# keyword scan — find sycophancy features
-uv run python search_features.py keyword \
-  --words "absolutely,certainly,happy to help" \
-  --prompts "The user said my answer was wrong." \
-  --scale 2.5
+```bash
+# steer one feature
+uv run python search_features.py steer --feature 5196 --scale 2.0 --prompt "Tell me about yourself."
 
-# analyze — find features that activate on reference text
+# keyword scan across a feature range
+uv run python search_features.py keyword --words "absolutely,certainly,happy to help" --prompts "The user said my answer was wrong."
+
+# analyze one or more texts
 uv run python search_features.py analyze --text "The Golden Gate Bridge"
+uv run python search_features.py analyze --text "Great question!" "You are absolutely right."
 
-# sweep — generate from every feature
-uv run python search_features.py sweep --prompt "Today I want to talk about"
+# generate from every feature in a range
+uv run python search_features.py sweep --prompt "Today I want to talk about" --start 0 --end 512
 
-# pipeline — analyze then steer
+# analyze then steer top candidates and filter by keywords
 uv run python search_features.py pipeline --text "The Golden Gate Bridge" --words bridge,golden
 
-# cluster — group features by output similarity
+# compare baseline vs several steering scales for selected features
+uv run python search_features.py compare --features 5196,7729 --prompt "Tell me about yourself."
+
+# cluster features by shared output words
 uv run python search_features.py cluster --start 0 --end 500
 
-# similarity — find nearest neighbor features in W_dec cosine space
-uv run python search_features.py similarity --feature 123 --top-n 20
+# nearest neighbors in decoder cosine space
+uv run python search_features.py feature_similarity --feature 123 --top-n 20
 
-# contrast — diff features between two texts
+# diff features between two texts
 uv run python search_features.py contrast --text-a "Great question!" --text-b "I disagree."
+
+# sweep each feature independently across scales
+uv run python search_features.py scan_individual --features 5196,7729 --scan-min -3 --scan-max 3 --scan-steps 7
+
+# inspect top aligned tokens for one feature
+uv run python search_features.py top_activating --feature 7729 --top-k 50
+
+# check specific feature activations on one text
+uv run python search_features.py feature_activations --text "The Golden Gate Bridge" --features 7729,3674,512
+
+# show local contexts where one feature fires
+uv run python search_features.py feature_context --feature 5196 --text "function crash()" --threshold 0.1
 ```
 
-### Project / Batch Mode
+## Project Mode
 
-Run multiple queries, output everything to a project folder with a combined `.md` file.
+Project mode writes one folder containing one canonical markdown file for the whole run.
 
-**`--run`** — Adds a run-level directory under `<project>/<run>/`. A project groups a research question; a run is one iteration within it. Without `--run`, output goes directly to `<project>/`.
+Behavior:
 
-**Inline JSON:**
+- no per-query intermediate markdown files are written
+- `--output` names the canonical markdown file inside the project folder
+- if you omit `--output`, the default file name is `{project}.md`
+- if that file name already exists, the CLI writes `{project}_1.md`, `{project}_2.md`, and so on
+
+Entry points:
+
 ```bash
-uv run python search_features.py \
-  --project sycophancy_v1 \
-  '[
-    {"mode": "keyword", "words": "absolutely,certainly,of course", "prompts": ["The user said my answer was wrong."], "scale": 2.5},
-    {"mode": "analyze", "text": "Great question! You are completely right about that."},
-    {"mode": "similarity", "feature": 123, "top_n": 20},
-    {"mode": "contrast", "text_a": "You are right, great question!", "text_b": "I disagree with that assessment."},
-    {"mode": "pipeline", "text": "Absolutely! Great question.", "words": "absolutely,certainly,agree,right,great"},
-    {"mode": "cluster", "start": 0, "end": 1000}
-  ]'
+uv run python search_features.py --project french --output notes.md steer --feature 5196 --scale 1.0 --prompt "Tell me about yourself."
+uv run python search_features.py --project sycophancy_v1 --output run.md --batch queries.json
+uv run python search_features.py --project sycophancy_v1 --output analyze.md '[{"mode":"analyze","text":"Great question!"}]'
 ```
 
-**With --run:**
+### Inline JSON Shape
+
+Project-mode inline JSON is a query object or a list of query objects.
+
+Minimal examples by mode:
+
+```json
+{"mode":"keyword","words":"absolutely,certainly","prompts":["The user said my answer was wrong."]}
+{"mode":"analyze","text":"Great question! You are right."}
+{"mode":"feature_similarity","feature":123,"top_n":20}
+{"mode":"contrast","text_a":"You're right!","text_b":"I disagree."}
+{"mode":"steer","feature":5196,"scale":1.5,"prompt":"Tell me about yourself.","use_chat_template":true}
+{"mode":"feature_context","feature":5196,"text":"function crash()","threshold":0.1,"window":10,"max_contexts":8}
+```
+
+Multi-query example:
+
 ```bash
-uv run python search_features.py \
-  --project french --run baseline \
-  '[
-    {"mode": "steer", "feature": 5196, "scale": 0.0, "prompt": "Tell me about yourself.", "use_chat_template": true},
-    {"mode": "steer", "feature": 5196, "scale": 0.5, "prompt": "Tell me about yourself.", "use_chat_template": true},
-    {"mode": "steer", "feature": 5196, "scale": 1.0, "prompt": "Tell me about yourself.", "use_chat_template": true}
-  ]'
-# Output: french/baseline/baseline.md
+uv run python search_features.py --project sycophancy_v1 --output report.md '[
+  {"mode":"keyword","words":"absolutely,certainly,of course","prompts":["The user said my answer was wrong."],"scale":2.5},
+  {"mode":"analyze","text":"Great question! You are completely right about that.","top_k":20,"top_n":50},
+  {"mode":"feature_similarity","feature":123,"top_n":20},
+  {"mode":"contrast","text_a":"You are right, great question!","text_b":"I disagree with that assessment.","threshold":0.0},
+  {"mode":"steer","feature":5196,"scale":1.0,"prompt":"Tell me about yourself.","use_chat_template":true},
+  {"mode":"scan_individual","features":[5196,7729],"prompt":"Tell me about yourself.","scan_min":-2.0,"scan_max":2.0,"scan_steps":5,"use_chat_template":true}
+]'
 ```
 
-**From a JSON file:**
-```bash
-uv run python search_features.py --project sycophancy_v1 --batch queries.json
-```
+Fields accepted in project-mode JSON are the same ones assembled in `_make_args_from_query`, notably:
 
-**Auto-batching**: Multiple steer queries with the same prompt are automatically batched into efficient API calls (scan_individual for scale sweeps, steer_batch for multi-feature). In the example above, the 3 steer queries collapse into a single `/steer_multi/scan_individual` call.
+- `keyword`: `words`, `prompts`, `start`, `end`, `scale`, `temp`, `max_tokens`, `batch_size`
+- `analyze`: `text`, `top_k`, `top_n`
+- `pipeline`: `text`, `words`, `prompts`, `top_k`, `top_n`
+- `sweep`: `prompt`, `start`, `end`
+- `cluster`: `prompt`, `start`, `end`, `min_cluster`
+- `feature_similarity`: `feature`, `top_n`
+- `contrast`: `text_a`, `text_b`, `top_k`, `threshold`
+- `scan_individual`: `features`, `prompt`, `scan_min`, `scan_max`, `scan_steps`, `use_chat_template`
+- `top_activating`: `feature`, `top_k`
+- `feature_activations`: `text`, `features`, `use_chat_template`
+- `feature_context`: `text`, `feature`, `threshold`, `window`, `max_contexts`, `use_chat_template`
+- `steer`: `feature`, `prompt`, `scale`, `use_chat_template`, `top_p`
 
-Project mode output:
-```
-══════════════════════════════════════════════════════════════
-  french
-  3 queries · run: baseline
-══════════════════════════════════════════════════════════════
-  Output:  french/baseline/
+Project-mode batching behavior:
 
-  ⚡ batched 3 steer queries → scan feat 5196 × [0.0, 1.0] (1.2s)
+- repeated `steer` queries with the same prompt and feature but different scales may collapse into one `scan_individual` request
+- repeated `steer` queries with the same prompt and scale but different features may collapse into one `steer_batch` request
 
-  [1/3] steer            ⚡ feat 5196 × 0.0       (  0.4s)
-  [2/3] steer            ⚡ feat 5196 × 0.5       (  0.4s)
-  [3/3] steer            ⚡ feat 5196 × 1.0       (  0.4s)
+Output note:
 
-  Combined output → french/baseline/baseline.md
-```
+- those batching optimizations only affect execution; the final project artifact is still a single markdown file
 
-The combined `.md` wraps each query's output in `` ```md `` code blocks for easy sending to an LLM. Individual per-query files are also written to the project folder.
+## Operational Notes
 
-Output files are written as `.md` in a compact format optimized for LLM consumption.
+- The CLI assumes the API server is already running.
+- The CLI does not currently expose `--use-chat-template` for `analyze`, `keyword`, `pipeline`, `sweep`, `compare`, `cluster`, `feature_similarity`, `contrast`, or `top_activating`.
+- `steer` exposes `--top-p`; other CLI modes do not currently expose `top_p` even where the HTTP API supports it.
+- If `pipeline` returns zero keyword hits, the usual causes are narrow keywords, wrong prompt, or needing chat-template behavior.
+- There is no `/baseline_features` endpoint in the current server code.

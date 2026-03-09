@@ -16,6 +16,8 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
+import cli_formatting as fmt
+
 from train_sae import (
     TrainConfig,
     SparseAutoencoder,
@@ -29,26 +31,18 @@ from train_sae import (
 # ──────────────────────────────────────────────
 
 class C:
-    RESET   = "\033[0m"
-    BOLD    = "\033[1m"
-    DIM     = "\033[2m"
-
-    HEADER  = "\033[38;5;75m"   # soft blue
-    TOKEN   = "\033[38;5;222m"  # gold
-    ACT_HI  = "\033[38;5;196m"  # red, high activation
-    ACT_MED = "\033[38;5;208m"  # orange
-    ACT_LO  = "\033[38;5;250m"  # dim gray
+    RESET   = fmt.RESET
+    BOLD    = fmt.BOLD
+    DIM     = fmt.DIM
+    HEADER  = fmt.HEADER
+    TOKEN   = fmt.TOKEN
+    ACT_HI  = fmt.ACT_HI
+    ACT_MED = fmt.ACT_MED
+    ACT_LO  = fmt.ACT_LO
 
 
 def _act_color(value: float, max_val: float) -> str:
-    if max_val <= 0:
-        return C.ACT_LO
-    r = value / max_val
-    if r > 0.7:
-        return C.ACT_HI
-    if r > 0.3:
-        return C.ACT_MED
-    return C.ACT_LO
+    return fmt.act_color(value, max_val)
 
 
 def _bar(value: float, max_val: float, width: int = 15) -> str:
@@ -195,13 +189,11 @@ def format_results(
     lines.append(f"  {C.DIM}{'─' * 66}{C.RESET}")
 
     for i, (tok, tid, res) in enumerate(zip(tokens, token_ids, results)):
-        tok_disp = repr(tok)[1:-1]
-        if len(tok_disp) > 20:
-            tok_disp = tok_disp[:17] + "..."
+        tok_disp = fmt.pad_display(fmt.fit_display(repr(tok)[1:-1], 20), 20)
 
         lines.append(
             f"\n  {C.TOKEN}[{i:3d}]{C.RESET} "
-            f"{C.BOLD}{tok_disp:<20s}{C.RESET} "
+            f"{C.BOLD}{tok_disp}{C.RESET} "
             f"{C.DIM}id={tid.item():<6d}{C.RESET}  "
             f"L0={res['l0']:3.0f}  "
             f"cos={res['cos_sim']:.3f}  "

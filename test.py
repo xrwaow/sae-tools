@@ -7,28 +7,28 @@ Just edit the calls at the bottom and run:
 
 import requests
 
+import cli_formatting as fmt
+
 BASE = "http://localhost:8000"
 
 
 # ── ANSI colors ──────────────────────────────
 
 class C:
-    RESET   = "\033[0m"
-    BOLD    = "\033[1m"
-    DIM     = "\033[2m"
-    HEADER  = "\033[38;5;75m"
-    TOKEN   = "\033[38;5;222m"
-    ACT_HI  = "\033[38;5;196m"
-    ACT_MED = "\033[38;5;208m"
-    ACT_LO  = "\033[38;5;250m"
-    GREEN   = "\033[38;5;114m"
-    CYAN    = "\033[38;5;81m"
+    RESET   = fmt.RESET
+    BOLD    = fmt.BOLD
+    DIM     = fmt.DIM
+    HEADER  = fmt.HEADER
+    TOKEN   = fmt.TOKEN
+    ACT_HI  = fmt.ACT_HI
+    ACT_MED = fmt.ACT_MED
+    ACT_LO  = fmt.ACT_LO
+    GREEN   = fmt.GREEN
+    CYAN    = fmt.CYAN
 
 
 def _act_color(val: float, mx: float) -> str:
-    if mx <= 0: return C.ACT_LO
-    r = val / mx
-    return C.ACT_HI if r > 0.7 else C.ACT_MED if r > 0.3 else C.ACT_LO
+    return fmt.act_color(val, mx)
 
 
 def _bar(val: float, mx: float, w: int = 15) -> str:
@@ -84,11 +84,10 @@ def _print_analyze(data: dict, prompt: str):
     print(f"  {C.DIM}{'─' * 66}{C.RESET}")
 
     for t in data["per_token"]:
-        tok = repr(t["token"])[1:-1]
-        if len(tok) > 20: tok = tok[:17] + "..."
+        tok = fmt.pad_display(fmt.fit_display(repr(t["token"])[1:-1], 20), 20)
         print(
             f"\n  {C.TOKEN}[{t['position']:3d}]{C.RESET} "
-            f"{C.BOLD}{tok:<20s}{C.RESET} "
+            f"{C.BOLD}{tok}{C.RESET} "
             f"{C.DIM}id={t['token_id']:<6d}{C.RESET}  "
             f"L0={t['l0']:3d}  cos={t['cos_sim']:.3f}  loss={t['recon_loss']:.3f}"
         )

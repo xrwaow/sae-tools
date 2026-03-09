@@ -2,8 +2,9 @@
 SAE inference API — load model + SAE once, serve over HTTP.
 
 Endpoints:
-    POST /analyze   — per-token feature activations
-    POST /steer     — generate text with a feature direction scaled in
+    POST /analyze          — per-token feature activations
+    POST /feature_context  — where a feature fires inside a specific text
+    POST /steer            — generate text with a feature direction scaled in
 
 Usage:
     uv run python api_sae.py -c sae_L12_resid_post_final.pt
@@ -146,6 +147,15 @@ class FeatureActivationsRequest(BaseModel):
     use_chat_template: bool = False
 
 
+class FeatureContextRequest(BaseModel):
+    text: str
+    feature: int = Field(ge=0, description="Feature index to inspect")
+    threshold: float = Field(default=0.0, description="Min activation to count as firing")
+    window: int = Field(default=12, ge=0, le=200, description="Tokens of left/right context to include")
+    max_contexts: int = Field(default=20, ge=1, le=200, description="Maximum firing contexts to return")
+    use_chat_template: bool = False
+
+
 class TopActivatingRequest(BaseModel):
     feature: int = Field(ge=0, description="SAE feature index")
     top_k: int = Field(default=50, ge=1, le=500, description="Number of top tokens to return")
@@ -208,19 +218,17 @@ app = FastAPI(
 )
 
 
-# ──────────────────────────────────────────────
-# /analyze
-# ──────────────────────────────────────────────
+def _prepare_text(text: str, use_chat_template: bool) -> str:
+    if not use_chat_template:
+        return text
+    messages = [{"role": "user", "content": text}]
+    return S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
-@app.post("/analyze", response_model=AnalyzeResponse)
-async def analyze(req: AnalyzeRequest):
+
+def _collect_model_activations(text: str, use_chat_template: bool):
     device = S.device
-    text = req.text
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": text}]
-        text = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-
-    inputs = S.tokenizer(text, return_tensors="pt").to(device)
+    prepared_text = _prepare_text(text, use_chat_template)
+    inputs = S.tokenizer(prepared_text, return_tensors="pt").to(device)
     token_ids = inputs.input_ids[0]
     tokens = [S.tokenizer.decode(tid) for tid in token_ids]
 
@@ -235,7 +243,16 @@ async def analyze(req: AnalyzeRequest):
         S.model(**inputs)
     handle.remove()
 
-    activations = collected[0]
+    return token_ids, tokens, collected[0]
+
+
+# ──────────────────────────────────────────────
+# /analyze
+# ──────────────────────────────────────────────
+
+@app.post("/analyze", response_model=AnalyzeResponse)
+async def analyze(req: AnalyzeRequest):
+    token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
     x_hat, acts, _pre = S.sae(activations)
     recon_loss = (activations - x_hat).pow(2).sum(-1)
     cos_sim = F.cosine_similarity(activations, x_hat, dim=-1)
@@ -295,6 +312,68 @@ async def analyze(req: AnalyzeRequest):
     if feature_positions is not None:
         return JSONResponse(content={**resp.model_dump(), "feature_positions": feature_positions})
     return resp
+
+
+# ──────────────────────────────────────────────
+# /feature_context — inspect one feature in local token context
+# ──────────────────────────────────────────────
+
+@app.post("/feature_context")
+async def feature_context(req: FeatureContextRequest):
+    if req.feature >= S.cfg.d_sae:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": f"feature must be in [0, {S.cfg.d_sae})"},
+        )
+
+    _token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
+    _x_hat, acts, _pre = S.sae(activations)
+
+    feat_column = acts[:, req.feature]
+    total_activation = float(feat_column.sum().item())
+    max_activation = float(feat_column.max().item()) if len(tokens) else 0.0
+
+    firing_positions = [
+        pos for pos in range(len(tokens))
+        if float(feat_column[pos].item()) > req.threshold
+    ]
+    firing_positions.sort(key=lambda pos: -float(feat_column[pos].item()))
+    firing_positions = firing_positions[:req.max_contexts]
+
+    contexts = []
+    for pos in firing_positions:
+        start = max(0, pos - req.window)
+        end = min(len(tokens), pos + req.window + 1)
+        context_tokens = []
+        for idx in range(start, end):
+            act = float(feat_column[idx].item())
+            context_tokens.append({
+                "position": idx,
+                "token": tokens[idx],
+                "activation": round(act, 5),
+                "fires": act > req.threshold,
+            })
+        contexts.append({
+            "position": pos,
+            "token": tokens[pos],
+            "activation": round(float(feat_column[pos].item()), 5),
+            "start": start,
+            "end": end,
+            "snippet": "".join(tokens[start:end]),
+            "tokens": context_tokens,
+        })
+
+    return {
+        "text": req.text,
+        "feature": req.feature,
+        "num_tokens": len(tokens),
+        "threshold": req.threshold,
+        "window": req.window,
+        "total_activation": round(total_activation, 5),
+        "max_activation": round(max_activation, 5),
+        "firing_tokens": int((feat_column > req.threshold).sum().item()),
+        "contexts": contexts,
+    }
 
 
 # ──────────────────────────────────────────────
@@ -726,12 +805,6 @@ async def contrast(req: ContrastRequest):
 @app.post("/feature_activations")
 async def feature_activations(req: FeatureActivationsRequest):
     """Lightweight: run SAE on text, return activations only for the requested features."""
-    device = S.device
-    text = req.text
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": text}]
-        text = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-
     bad = [i for i in req.features if i < 0 or i >= S.cfg.d_sae]
     if bad:
         return JSONResponse(
@@ -739,25 +812,10 @@ async def feature_activations(req: FeatureActivationsRequest):
             content={"detail": f"feature indices must be in [0, {S.cfg.d_sae}), got: {bad}"},
         )
 
-    inputs = S.tokenizer(text, return_tensors="pt").to(device)
-    token_ids = inputs.input_ids[0]
-    tokens = [S.tokenizer.decode(tid) for tid in token_ids]
-
-    collected: list[torch.Tensor] = []
-
-    def hook_fn(_mod, _inp, out):
-        h = out[0] if isinstance(out, tuple) else out
-        collected.append(h[0].detach().float())
-
-    handle = S.hook_target.register_forward_hook(hook_fn)
-    with torch.no_grad():
-        S.model(**inputs)
-    handle.remove()
-
-    activations = collected[0]
+    _token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
     _x_hat, acts, _pre = S.sae(activations)
 
-    feat_idx = torch.tensor(req.features, dtype=torch.long, device=device)
+    feat_idx = torch.tensor(req.features, dtype=torch.long, device=S.device)
     selected = acts[:, feat_idx]  # [n_tokens, n_features]
 
     per_feature: dict[int, dict] = {}

@@ -12,20 +12,21 @@ Usage:
     # Single commands (unchanged)
     uv run python search_features.py keyword --words bridge,golden,francisco,orange
     uv run python search_features.py analyze --text "The Golden Gate Bridge is beautiful"
+    uv run python search_features.py feature_context --feature 7729 --text "The Golden Gate Bridge is beautiful"
     uv run python search_features.py pipeline --text "The Golden Gate Bridge" --words bridge,golden
-    uv run python search_features.py similarity --feature 123 --top-n 20
+    uv run python search_features.py feature_similarity --feature 123 --top-n 20
     uv run python search_features.py contrast --text-a "Great question!" --text-b "I disagree."
 
-    # Project mode: run multiple queries, output to a folder
-    uv run python search_features.py --project sycophancy_v1 '[
+        # Project mode: run multiple queries, write one combined .md in a folder
+        uv run python search_features.py --project sycophancy_v1 --output report.md '[
       {"mode": "keyword", "words": "absolutely,certainly", "prompts": ["Tell me"], "scale": 2.5},
       {"mode": "analyze", "text": "Great question! You are right."},
-      {"mode": "similarity", "feature": 123},
+    {"mode": "feature_similarity", "feature": 123},
       {"mode": "contrast", "text_a": "You're right!", "text_b": "I disagree."}
     ]'
 
     # Or from a JSON file
-    uv run python search_features.py --project sycophancy_v1 --batch queries.json
+        uv run python search_features.py --project sycophancy_v1 --output report.md --batch queries.json
 """
 
 import argparse
@@ -68,15 +69,15 @@ def api_post(path: str, body: dict, timeout: int = TIMEOUT) -> dict | None:
         r.raise_for_status()
         return r.json()
     except requests.ConnectionError:
-        print(f"\n[ERROR] Can't connect to {BASE}{path}")
-        print("  Start the server:  uv run python api_sae.py -c <ckpt>\n")
+        print(f"\n  {fmt.ERR}[ERROR]{fmt.RESET} Can't connect to {BASE}{path}")
+        print(f"  {fmt.MUTED}Start the server:  uv run python api_sae.py -c <ckpt>{fmt.RESET}\n")
         sys.exit(1)
     except requests.HTTPError as e:
         try:
             detail = e.response.json()
         except Exception:
             detail = e.response.text[:200]
-        print(f"\n  [HTTP {e.response.status_code}] {path}: {detail}")
+        print(f"\n  {fmt.WARN}[HTTP {e.response.status_code}]{fmt.RESET} {path}: {detail}")
         return None
 
 
@@ -92,7 +93,7 @@ def api_get(path: str) -> dict | None:
 def get_info() -> dict:
     info = api_get("/info")
     if not info:
-        print("[ERROR] Can't reach /info — is the server running?")
+        print(f"{fmt.ERR}[ERROR]{fmt.RESET} Can't reach /info — is the server running?")
         sys.exit(1)
     return info
 
@@ -141,6 +142,19 @@ def analyze_batch(texts: list[str], top_k: int = 20) -> list[dict] | None:
     return api_post("/analyze_batch", {"texts": texts, "top_k": top_k})
 
 
+def feature_context_api(text: str, feature: int, threshold: float = 0.0,
+                        window: int = 12, max_contexts: int = 20,
+                        use_chat_template: bool = False) -> dict | None:
+    return api_post("/feature_context", {
+        "text": text,
+        "feature": feature,
+        "threshold": threshold,
+        "window": window,
+        "max_contexts": max_contexts,
+        "use_chat_template": use_chat_template,
+    })
+
+
 def feature_similarity(feature: int, top_n: int = 20) -> dict | None:
     return api_post("/feature_similarity", {"feature": feature, "top_n": top_n})
 
@@ -170,6 +184,109 @@ def progress(i: int, total: int, hits: int, width: int = 36, extra: str = ""):
 
 
 _t0: float = 0  # set by each command
+
+
+def _display_token(token: str) -> str:
+    return token.replace("\n", "\\n").replace("\t", "\\t")
+
+
+def _render_context_lines(tokens: list[dict], max_activation: float, width: int = 88) -> list[str]:
+    """Wrap token snippets while preserving ANSI-highlighted activation spans."""
+    lines: list[str] = []
+    current = ""
+
+    for tok in tokens:
+        text = _display_token(tok["token"])
+        piece = fmt.highlight_token(text, tok["activation"], max_activation) if tok["fires"] else text
+
+        if current and fmt.display_width(current) + fmt.display_width(piece) > width:
+            lines.append(current)
+            current = piece
+        else:
+            current += piece
+
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _context_hits(context_tokens: list[dict], threshold: float) -> list[str]:
+    hits = []
+    for tok in context_tokens:
+        if tok["activation"] > threshold:
+            hits.append(f"{tok['position']}:{repr(_display_token(tok['token']))}={tok['activation']:.3f}")
+    return hits
+
+
+def _maybe_write_md(args, md_lines: list[str], stem: str) -> str | None:
+    out_path = getattr(args, "output", None)
+    if not out_path and not getattr(args, "md", False):
+        return None
+    if not out_path:
+        out_path = f"{stem}_{int(time.time())}.md"
+    path = _next_available_path(Path(out_path))
+    _write_md(path, md_lines)
+    return str(path)
+
+
+def _next_available_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+
+    suffix = path.suffix
+    stem = path.name[:-len(suffix)] if suffix else path.name
+    counter = 1
+
+    while True:
+        candidate = path.with_name(f"{stem}_{counter}{suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _write_md(path: Path, md_lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(md_lines))
+
+
+def _ensure_md_suffix(path: Path) -> Path:
+    if path.suffix:
+        return path
+    return path.with_name(f"{path.name}.md")
+
+
+def _project_output_path(project_name: str, out_dir: Path, output_name: str | None) -> Path:
+    if output_name:
+        path = Path(output_name)
+        if not path.is_absolute():
+            path = out_dir / path
+    else:
+        path = out_dir / project_name
+
+    path = _ensure_md_suffix(path)
+    return _next_available_path(path)
+
+
+def _append_project_block(all_blocks: list[str], label: str, md_lines: list[str]) -> None:
+    all_blocks.append(f"## {label}")
+    all_blocks.append("")
+    for line in md_lines:
+        if line.startswith("#"):
+            all_blocks.append(f"#{line}")
+        else:
+            all_blocks.append(line)
+    all_blocks.append("")
+
+
+def _extract_sample(md_lines: list[str]) -> str | None:
+    if not md_lines:
+        return None
+    if md_lines[0] == "# steer" and md_lines:
+        return fmt.trunc(md_lines[-1], 72)
+    for line in md_lines:
+        if line.startswith("> "):
+            return fmt.trunc(line[2:], 72)
+    return None
 
 
 # ═══════════════════════════════════════════════
@@ -271,15 +388,15 @@ def cmd_keyword(args):
 
     if not quiet:
         if hits:
-            out_path = args.output or f"keyword_hits_{int(time.time())}.md"
-            Path(out_path).write_text("\n".join(md))
             fmt.section(f"{len(hits)} hits")
             print(f"  {'feat':>6s}  {'words':<30s}  output")
             print(f"  {fmt.DIM}{'─'*6}  {'─'*30}  {'─'*60}{fmt.RESET}")
             for h in hits:
                 wds = ", ".join(h["matched_words"])
                 print(f"  {fmt.FEAT}{h['feature']:>6d}{fmt.RESET}  {wds:<30s}  {fmt.DIM}{h['output'][:60]}{fmt.RESET}")
-            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}")
+            out_path = _maybe_write_md(args, md, "keyword_hits")
+            if out_path:
+                print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}")
         else:
             print(f"\n  {fmt.WARN}No hits found.{fmt.RESET}")
         print()
@@ -321,11 +438,14 @@ def cmd_analyze(args):
 
         if not data:
             if not quiet:
-                print(f"  [WARN] analyze failed for: {text[:60]}")
+                print(f"  {fmt.WARN}[WARN]{fmt.RESET} analyze failed for: {text[:60]}")
             continue
 
         if not quiet:
-            print(f"  \"{text[:70]}\"  →  {data['num_tokens']} tokens, avg_l0={data['avg_l0']:.1f}")
+            print(
+                f"  {fmt.TOKEN}\"{text[:70]}\"{fmt.RESET}  {fmt.MUTED}→{fmt.RESET}  "
+                f"{data['num_tokens']} tokens, avg_l0={data['avg_l0']:.1f}"
+            )
 
         for tok_info in data["per_token"]:
             for feat in tok_info["top_features"]:
@@ -337,7 +457,7 @@ def cmd_analyze(args):
 
     if not feat_score:
         if not quiet:
-            print("  No features found.")
+            print(f"  {fmt.WARN}No features found.{fmt.RESET}")
         return ["# analyze results", "No features found."], "0 feats"
 
     ranked = sorted(feat_score.items(), key=lambda x: -x[1])
@@ -348,10 +468,14 @@ def cmd_analyze(args):
         print(f"  {'feat':>6s}  {'total_act':>10s}  {'count':>5s}  sample tokens")
         print(f"  {fmt.DIM}{'─'*6}  {'─'*10}  {'─'*5}  {'─'*50}{fmt.RESET}")
 
+        max_score = ranked[0][1]
         for fid, score in ranked[:n_show]:
             samples = feat_texts[fid][:4]
             sample_str = "  ".join(f"{repr(tok)}:{act:.2f}" for _, tok, act in samples)
-            print(f"  {fmt.FEAT}{fid:>6d}{fmt.RESET}  {score:>10.3f}  {feat_count[fid]:>5d}  {fmt.DIM}{sample_str[:60]}{fmt.RESET}")
+            print(
+                f"  {fmt.FEAT}{fid:>6d}{fmt.RESET}  {fmt.act_value(score, max_score, '>10.3f')}  "
+                f"{feat_count[fid]:>5d}  {fmt.DIM}{sample_str[:60]}{fmt.RESET}"
+            )
 
     md = [
         "# analyze results",
@@ -370,9 +494,9 @@ def cmd_analyze(args):
     summary = f"{len(ranked)} feats"
 
     if not quiet:
-        out_path = args.output or f"analyze_hits_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}Full ranking ({len(ranked)} features) → {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, "analyze_hits")
+        if out_path:
+            print(f"\n  {fmt.DIM}Full ranking ({len(ranked)} features) → {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -394,7 +518,6 @@ def cmd_sweep(args):
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
 
-    out_path = args.output or f"sweep_{int(time.time())}.md"
     all_feats = list(range(start, end))
     total = len(all_feats)
 
@@ -403,7 +526,6 @@ def cmd_sweep(args):
         fmt.kv("prompt", fmt.trunc(prompt))
         fmt.kv("scale", str(scale))
         fmt.kv("batch size", f"{batch_sz}  ({(total + batch_sz - 1) // batch_sz} batches)")
-        fmt.kv("output", out_path)
         print()
 
     done = 0
@@ -412,31 +534,31 @@ def cmd_sweep(args):
     batch_num = 0
     md_lines = [f"# sweep", f"prompt: {prompt} | scale: {scale} | range: [{start}, {end})", ""]
 
-    with open(out_path, "w") as fout:
-        fout.write(f"# sweep\nprompt: {prompt} | scale: {scale} | range: [{start}, {end})\n\n")
-        for chunk in _chunked(all_feats, batch_sz):
-            batch_num += 1
-            if show_progress:
-                print(f"\r  batch {batch_num}/{n_batches}  feats [{chunk[0]}..{chunk[-1]}] ...",
-                      end="", flush=True)
+    for chunk in _chunked(all_feats, batch_sz):
+        batch_num += 1
+        if show_progress:
+            print(f"\r  batch {batch_num}/{n_batches}  feats [{chunk[0]}..{chunk[-1]}] ...",
+                  end="", flush=True)
 
-            results = steer_batch(prompt, chunk, scale=scale,
-                                  max_tokens=args.max_tokens, temp=args.temp)
-            if results:
-                for r in results:
-                    fout.write(f"## {r['feature']}\n{r['generated'].strip()}\n\n")
-                    md_lines.append(f"## {r['feature']}")
-                    md_lines.append(r['generated'].strip())
-                    md_lines.append("")
-                fout.flush()
+        results = steer_batch(prompt, chunk, scale=scale,
+                              max_tokens=args.max_tokens, temp=args.temp)
+        if results:
+            for r in results:
+                md_lines.append(f"## {r['feature']}")
+                md_lines.append(r['generated'].strip())
+                md_lines.append("")
 
-            done += len(chunk)
-            if show_progress:
-                progress(done, total, done)
+        done += len(chunk)
+        if show_progress:
+            progress(done, total, done)
 
     elapsed = time.time() - _t0
     if not quiet:
-        print(f"\n\n  {fmt.OK}Done{fmt.RESET} — {total} outputs → {fmt.DIM}{out_path}{fmt.RESET}  ({elapsed:.1f}s, {total/elapsed:.1f} feat/s)\n")
+        out_path = _maybe_write_md(args, md_lines, "sweep")
+        if out_path:
+            print(f"\n\n  {fmt.OK}Done{fmt.RESET} — {total} outputs → {fmt.DIM}{out_path}{fmt.RESET}  ({elapsed:.1f}s, {total/elapsed:.1f} feat/s)\n")
+        else:
+            print(f"\n\n  {fmt.OK}Done{fmt.RESET} — {total} outputs  ({elapsed:.1f}s, {total/elapsed:.1f} feat/s)\n")
 
     return md_lines, f"{total} feats"
 
@@ -532,12 +654,11 @@ def cmd_pipeline(args):
 
                 # Keep a few samples for diagnostics
                 if len(steered_samples) < 5:
-                    steered_samples.append(f"feat {r['feature']}: {out.strip()[:100]}")
+                    steered_samples.append((r["feature"], fmt.trunc(out, 92)))
 
                 if not quiet:
-                    tag = "✓" if is_hit else " "
-                    truncated = out.strip().replace("\n", " ")[:80]
-                    print(f"  {tag} feat {r['feature']:>5d}  {truncated}")
+                    tag = f"{fmt.OK}✓{fmt.RESET}" if is_hit else " "
+                    print(f"  {tag} {fmt.feat_text(r['feature'], fmt.trunc(out, 80))}")
 
                 if is_hit:
                     hits.append({
@@ -579,33 +700,31 @@ def cmd_pipeline(args):
 
     if not quiet:
         if hits:
-            out_path = args.output or f"pipeline_hits_{int(time.time())}.md"
-            Path(out_path).write_text("\n".join(md))
-            print(f"  {len(hits)} hits → {out_path}")
+            out_path = _maybe_write_md(args, md, "pipeline_hits")
+            if out_path:
+                print(f"  {len(hits)} hits → {out_path}")
         else:
-            # ── Diagnostic output for 0 hits ──
-            print(f"\n  ┌─ Pipeline Diagnostics ──────────────────────────────")
-            print(f"  │ Analyzed {len(texts)} text(s), found {len(ranked)} unique features")
-            print(f"  │ Selected top {len(candidate_feats)} candidates for steering")
-            print(f"  │ Steered {steered_total} (feature × prompt) combinations")
+            fmt.section("pipeline diagnostics")
+            fmt.kv("analyzed", f"{len(texts)} text(s), {len(ranked)} unique features")
+            fmt.kv("selected", f"top {len(candidate_feats)} candidates for steering")
+            fmt.kv("steered", f"{steered_total} (feature × prompt) combinations")
             if words:
-                print(f"  │ Keywords checked: {words}")
-                print(f"  │ None of the {steered_total} outputs matched any keyword.")
+                fmt.kv("keywords", str(words))
+                print(f"  {fmt.WARN}None of the {steered_total} outputs matched any keyword.{fmt.RESET}")
             else:
-                print(f"  │ No keywords specified — all outputs counted as hits (still 0?).")
+                print(f"  {fmt.WARN}No keywords specified — all outputs counted as hits (still 0?).{fmt.RESET}")
             if steered_samples:
-                print(f"  │")
-                print(f"  │ Sample outputs:")
-                for s in steered_samples[:3]:
-                    print(f"  │   {s}")
-            print(f"  │")
+                print()
+                print(f"  {fmt.DIM}sample outputs{fmt.RESET}")
+                for feature_id, sample_text in steered_samples[:3]:
+                    print(f"    {fmt.feat_text(feature_id, sample_text)}")
+            print()
             if not candidate_feats:
-                print(f"  │ → No features activated on the reference text.")
-                print(f"  │   Try different text or increase --top-k.")
+                print(f"  {fmt.WARN}No features activated on the reference text.{fmt.RESET}")
+                print(f"  {fmt.MUTED}Try different text or increase --top-k.{fmt.RESET}")
             else:
-                print(f"  │ → Try broader keywords, different prompts, higher scale,")
-                print(f"  │   or add use_chat_template to the query.")
-            print(f"  └────────────────────────────────────────────────────")
+                print(f"  {fmt.MUTED}Try broader keywords, different prompts, higher scale,{fmt.RESET}")
+                print(f"  {fmt.MUTED}or add use_chat_template to the query.{fmt.RESET}")
         print()
 
     # Also print diagnostics in quiet mode (project mode) when 0 hits
@@ -613,7 +732,8 @@ def cmd_pipeline(args):
         print(f"\n    [diag] {len(ranked)} feats found, {len(candidate_feats)} candidates, "
               f"{steered_total} steered, 0 matched keywords={words[:5] if words else '(none)'}")
         if steered_samples:
-            print(f"    [diag] sample: {steered_samples[0][:100]}")
+            feature_id, sample_text = steered_samples[0]
+            print(f"    [diag] feat {feature_id}: {sample_text}")
 
     return md, summary
 
@@ -625,33 +745,65 @@ def cmd_pipeline(args):
 def cmd_compare(args):
     """For each candidate feature, generate with and without steering to see the diff."""
     info = get_info()
-    feats = [int(f.strip()) for f in args.features.split(",")]
+    feats = args.features if isinstance(args.features, list) else [int(f.strip()) for f in args.features.split(",")]
     prompt = args.prompt
     scale = args.scale
+    quiet = getattr(args, '_quiet', False)
 
-    fmt.section(f"compare · {len(feats)} features")
-    fmt.kv("prompt", fmt.trunc(prompt))
-    fmt.kv("scale", str(scale))
-    print()
+    if not quiet:
+        fmt.section(f"compare · {len(feats)} features")
+        fmt.kv("prompt", fmt.trunc(prompt))
+        fmt.kv("scale", str(scale))
+        print()
 
     # Baseline (no steering, scale=0)
     baseline = steer(prompt, feats[0], scale=0.0,
                      max_tokens=args.max_tokens, temp=0.01)
-    print(f"  {'BASELINE':<12s}  {baseline.strip()[:100] if baseline else '(failed)'}\n")
-    print(f"  {'─'*80}")
+    baseline_text = fmt.trunc(baseline, 100) if baseline else "(failed)"
+    if not quiet:
+        print(f"  {fmt.pad_display('BASELINE', 12)}  {baseline_text}\n")
+        print(f"  {'─'*80}")
+
+    md = [
+        "# compare",
+        f"model: {info['model_id']}",
+        f"prompt: {repr(prompt)}",
+        f"scale: {scale}",
+        f"features: {', '.join(str(f) for f in feats)}",
+        "",
+        "## baseline",
+        "",
+        baseline if baseline else "(failed)",
+        "",
+    ]
 
     for feat_id in feats:
+        md.append(f"## feat {feat_id}")
+        md.append("")
         for s in [scale * 0.5, scale, scale * 2.0]:
             out = steer(prompt, feat_id, scale=s,
                         max_tokens=args.max_tokens, temp=args.temp)
             if out is None:
+                md.append(f"scale {s}: (failed)")
                 continue
-            truncated = out.strip().replace("\n", " ")[:100]
-            print(f"  feat {feat_id:>5d} ×{s:<5.1f}  {truncated}")
+            truncated = fmt.trunc(out, 100)
+            md.append(f"scale {s}")
+            md.append(out.strip())
+            md.append("")
+            if not quiet:
+                print(f"  {fmt.feat_text(feat_id, f'×{s:<5.1f}  {truncated}')}")
+        if md[-1] != "":
+            md.append("")
+        if not quiet:
+            print()
+
+    if not quiet:
+        out_path = _maybe_write_md(args, md, "compare")
+        if out_path:
+            print(f"  {fmt.DIM}→ {out_path}{fmt.RESET}")
         print()
 
-    print()
-    return [], f"{len(feats)} feats"
+    return md, f"{len(feats)} feats"
 
 
 # ═══════════════════════════════════════════════
@@ -726,13 +878,16 @@ def cmd_cluster(args):
 
     if not quiet:
         fmt.section(f"clusters ≥{threshold} features")
-        print(f"  {'keyword':<20s}  {'count':>5s}  feature ids")
+        print(f"  {fmt.pad_display('keyword', 20)}  {'count':>5s}  feature ids")
         print(f"  {fmt.DIM}{'─'*20}  {'─'*5}  {'─'*50}{fmt.RESET}")
         for word, feats in list(clusters.items())[:50]:
             feat_str = ", ".join(str(f) for f in feats[:15])
             if len(feats) > 15:
                 feat_str += f", ... (+{len(feats)-15})"
-            print(f"  {word:<20s}  {fmt.FEAT}{len(feats):>5d}{fmt.RESET}  {fmt.DIM}{feat_str}{fmt.RESET}")
+            print(
+                f"  {fmt.pad_display(fmt.fit_display(word, 20), 20)}  "
+                f"{fmt.FEAT}{len(feats):>5d}{fmt.RESET}  {fmt.DIM}{feat_str}{fmt.RESET}"
+            )
 
     md = [
         "# cluster results",
@@ -748,25 +903,25 @@ def cmd_cluster(args):
     summary = f"{len(clusters)} clusters"
 
     if not quiet:
-        out_path = args.output or f"clusters_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, "clusters")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
 
 # ═══════════════════════════════════════════════
-# MODE: similarity — nearest neighbors in W_dec cosine space
+# MODE: feature_similarity — nearest neighbors in W_dec cosine space
 # ═══════════════════════════════════════════════
 
-def cmd_similarity(args):
+def cmd_feature_similarity(args):
     info = get_info()
     feature = args.feature
     top_n = args.top_n
     quiet = getattr(args, '_quiet', False)
 
     if not quiet:
-        fmt.section(f"similarity · feat {feature}")
+        fmt.section(f"feature similarity · feat {feature}")
         fmt.kv("model", info['model_id'])
         fmt.kv("top_n", str(top_n))
         print()
@@ -775,7 +930,7 @@ def cmd_similarity(args):
     if not data:
         if not quiet:
             print(f"  {fmt.ERR}[ERROR] feature_similarity request failed{fmt.RESET}")
-        return ["# similarity", "request failed"], "error"
+        return ["# feature similarity", "request failed"], "error"
 
     if not quiet:
         print(f"  {'rank':>4s}  {'feat':>6s}  {'cos_sim':>8s}")
@@ -797,9 +952,9 @@ def cmd_similarity(args):
     summary = f"{len(data['neighbors'])} neighbors"
 
     if not quiet:
-        out_path = args.output or f"similarity_{feature}_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, f"feature_similarity_{feature}")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -840,12 +995,14 @@ def cmd_contrast(args):
 
         if a_only:
             print(f"  {fmt.DIM}A-only (top 10):{fmt.RESET}")
+            max_a = max(f["activation"] for f in a_only[:10])
             for f in a_only[:10]:
-                print(f"    {fmt.feat_label(f['feature'])}  act={f['activation']:.5f}")
+                print(f"    {fmt.feat_label(f['feature'])}  act={fmt.act_value(f['activation'], max_a, '.5f')}")
         if b_only:
             print(f"  {fmt.DIM}B-only (top 10):{fmt.RESET}")
+            max_b = max(f["activation"] for f in b_only[:10])
             for f in b_only[:10]:
-                print(f"    {fmt.feat_label(f['feature'])}  act={f['activation']:.5f}")
+                print(f"    {fmt.feat_label(f['feature'])}  act={fmt.act_value(f['activation'], max_b, '.5f')}")
 
     md = [
         "# contrast results",
@@ -871,9 +1028,9 @@ def cmd_contrast(args):
     summary = f"{len(a_only)}A {len(b_only)}B {len(shared)}sh"
 
     if not quiet:
-        out_path = args.output or f"contrast_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, "contrast")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -1001,9 +1158,9 @@ def cmd_scan_individual(args):
     summary = f"{len(per_feature)} feats × {scan_steps} scales"
 
     if not quiet:
-        out_path = args.output or f"scan_individual_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, "scan_individual")
+        if out_path:
+            print(f"  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -1077,9 +1234,9 @@ def cmd_steer(args):
     summary = f"feat {feature} × {scale}"
 
     if not quiet:
-        out_path = args.output or f"steer_{feature}_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, f"steer_{feature}")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -1120,8 +1277,13 @@ def cmd_top_activating(args):
 
     if not quiet:
         print(f"  {fmt.OK}Top aligned tokens:{fmt.RESET}")
+        max_score = max((t["score"] for t in top_tokens[:top_k]), default=0.0)
         for i, t in enumerate(top_tokens[:top_k]):
-            print(f"    {i+1:>3d}. {fmt.FEAT}{repr(t['token']):<20s}{fmt.RESET}  score={t['score']:.5f}")
+            token_label = fmt.pad_display(fmt.fit_display(repr(t["token"]), 20), 20)
+            print(
+                f"    {i+1:>3d}. {fmt.TOKEN}{token_label}{fmt.RESET}  "
+                f"score={fmt.act_value(t['score'], max_score, '.5f')}"
+            )
 
     md = [
         "# top_activating",
@@ -1137,9 +1299,9 @@ def cmd_top_activating(args):
     summary = f"{len(top_tokens)} top"
 
     if not quiet:
-        out_path = args.output or f"top_activating_{feature}_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, f"top_activating_{feature}")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -1204,7 +1366,11 @@ def cmd_feature_activations(args):
         tok_str = "  ".join(f"{repr(t['token'])}:{t['activation']:.2f}" for t in top_toks)
 
         if not quiet:
-            print(f"  {fmt.FEAT}{feat_str:>6s}{fmt.RESET}  {total:>8.3f}  {mx:>8.3f}  {firing:>6d}  {fmt.DIM}{tok_str[:60]}{fmt.RESET}")
+            row_max = max(total, mx)
+            print(
+                f"  {fmt.FEAT}{feat_str:>6s}{fmt.RESET}  {fmt.act_value(total, row_max, '>8.3f')}  "
+                f"{fmt.act_value(mx, row_max, '>8.3f')}  {firing:>6d}  {fmt.DIM}{tok_str[:60]}{fmt.RESET}"
+            )
 
         md.append(f"## feat {feat_str}")
         md.append(f"total: {total:.5f} | max: {mx:.5f} | firing_tokens: {firing}")
@@ -1215,9 +1381,129 @@ def cmd_feature_activations(args):
     summary = f"{len(feat_data)} feats checked"
 
     if not quiet:
-        out_path = args.output or f"feature_activations_{int(time.time())}.md"
-        Path(out_path).write_text("\n".join(md))
-        print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+        out_path = _maybe_write_md(args, md, "feature_activations")
+        if out_path:
+            print(f"\n  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
+
+    return md, summary
+
+
+# ═══════════════════════════════════════════════
+# MODE: feature_context — show where one feature fires in context
+# ═══════════════════════════════════════════════
+
+def cmd_feature_context(args):
+    """Inspect where a single feature fires within a specific text context."""
+    info = get_info()
+    text = args.text
+    feature = args.feature
+    threshold = args.threshold
+    window = args.window
+    max_contexts = args.max_contexts
+    use_chat = getattr(args, 'use_chat_template', False)
+    quiet = getattr(args, '_quiet', False)
+    show_progress = not quiet or getattr(args, '_show_progress', False)
+
+    if show_progress:
+        print(f"  {fmt.DIM}requesting /feature_context for feat {feature} ...{fmt.RESET}",
+              end="", flush=True)
+
+    data = feature_context_api(
+        text=text,
+        feature=feature,
+        threshold=threshold,
+        window=window,
+        max_contexts=max_contexts,
+        use_chat_template=use_chat,
+    )
+
+    if show_progress:
+        print(f" {fmt.OK}done{fmt.RESET}")
+
+    if not data:
+        if not quiet:
+            print(f"  {fmt.ERR}[ERROR] feature_context request failed{fmt.RESET}")
+        return ["# feature_context", "request failed"], "error"
+
+    contexts = data["contexts"]
+    max_activation = max((ctx["activation"] for ctx in contexts), default=data["max_activation"])
+
+    if not quiet:
+        fmt.kv("total activation", f"{data['total_activation']:.5f}")
+        fmt.kv("max activation", f"{data['max_activation']:.5f}")
+        fmt.kv("firing tokens", str(data['firing_tokens']))
+        print()
+
+        if not contexts:
+            print(f"  {fmt.WARN}No tokens exceeded threshold {threshold:.3f}.{fmt.RESET}")
+        else:
+            grouped: dict[str, dict] = {}
+            order: list[str] = []
+            for i, ctx in enumerate(contexts, start=1):
+                key = ctx["snippet"]
+                if key not in grouped:
+                    grouped[key] = {"tokens": ctx["tokens"], "hits": []}
+                    order.append(key)
+                grouped[key]["hits"].append((i, ctx))
+
+            for key in order:
+                group = grouped[key]
+                for line in _render_context_lines(group["tokens"], max_activation):
+                    print(f"  {line}")
+                for i, ctx in group["hits"]:
+                    print(
+                        f"    hit {i:>2d}  pos={ctx['position']:>4d}  "
+                        f"act={fmt.act_value(ctx['activation'], max_activation, '.5f')}  "
+                        f"tok={fmt.TOKEN}{repr(_display_token(ctx['token']))}{fmt.RESET}"
+                    )
+                print()
+
+    md = [
+        "# feature_context",
+        f"feature: {feature}",
+        f"text: {text}",
+        f"model: {info['model_id']}",
+        f"threshold: {threshold}",
+        f"window: {window}",
+        f"max_contexts: {max_contexts}",
+        f"use_chat_template: {use_chat}",
+        f"total_activation: {data['total_activation']:.5f}",
+        f"max_activation: {data['max_activation']:.5f}",
+        f"firing_tokens: {data['firing_tokens']}",
+        "",
+    ]
+
+    if not contexts:
+        md.append(f"no contexts above threshold {threshold:.5f}")
+    else:
+        md.append(f"## contexts ({len(contexts)} shown)")
+        md.append("")
+        grouped: dict[str, list[tuple[int, dict]]] = {}
+        order: list[str] = []
+        for i, ctx in enumerate(contexts, start=1):
+            key = ctx["snippet"]
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append((i, ctx))
+        for key in order:
+            first_ctx = grouped[key][0][1]
+            md.append(f"snippet: {key.replace(chr(10), '\\n').replace(chr(9), '\\t')}")
+            hits = _context_hits(first_ctx["tokens"], threshold)
+            if hits:
+                md.append(f"firing: {'; '.join(hits)}")
+            for i, ctx in grouped[key]:
+                md.append(
+                    f"  {i}. pos {ctx['position']} | act: {ctx['activation']:.5f} | token: {repr(_display_token(ctx['token']))}"
+                )
+            md.append("")
+
+    summary = f"{data['firing_tokens']} fires / {len(contexts)} shown"
+
+    if not quiet:
+        out_path = _maybe_write_md(args, md, f"feature_context_{feature}")
+        if out_path:
+            print(f"  {fmt.DIM}→ {out_path}{fmt.RESET}\n")
 
     return md, summary
 
@@ -1231,6 +1517,7 @@ def _make_args_from_query(query: dict, defaults: argparse.Namespace) -> argparse
     args = argparse.Namespace()
     # Copy common defaults
     args.output = None
+    args.md = False
     args.scale = query.get("scale", defaults.scale if hasattr(defaults, 'scale') else 2.0)
     args.temp = query.get("temp", defaults.temp if hasattr(defaults, 'temp') else 0.7)
     args.max_tokens = query.get("max_tokens", defaults.max_tokens if hasattr(defaults, 'max_tokens') else 64)
@@ -1266,7 +1553,7 @@ def _make_args_from_query(query: dict, defaults: argparse.Namespace) -> argparse
         args.start = query.get("start", 0)
         args.end = query.get("end", None)
         args.min_cluster = query.get("min_cluster", 3)
-    elif mode == "similarity":
+    elif mode == "feature_similarity":
         args.feature = query["feature"]
         args.top_n = query.get("top_n", 20)
     elif mode == "contrast":
@@ -1281,12 +1568,23 @@ def _make_args_from_query(query: dict, defaults: argparse.Namespace) -> argparse
         args.scan_max = query.get("scan_max", 5.0)
         args.scan_steps = query.get("scan_steps", 11)
         args.use_chat_template = query.get("use_chat_template", False)
+    elif mode == "compare":
+        features = query["features"]
+        args.features = features if isinstance(features, list) else str(features)
+        args.prompt = query.get("prompt", "Today, I want to talk about")
     elif mode == "top_activating":
         args.feature = query["feature"]
         args.top_k = query.get("top_k", 50)
     elif mode == "feature_activations":
         args.text = query["text"]
         args.features = query["features"]
+        args.use_chat_template = query.get("use_chat_template", False)
+    elif mode == "feature_context":
+        args.text = query["text"]
+        args.feature = query["feature"]
+        args.threshold = query.get("threshold", 0.0)
+        args.window = query.get("window", 12)
+        args.max_contexts = query.get("max_contexts", 20)
         args.use_chat_template = query.get("use_chat_template", False)
     elif mode == "steer":
         args.feature = query["feature"]
@@ -1303,12 +1601,14 @@ _MODE_FN = {
     "analyze": cmd_analyze,
     "pipeline": cmd_pipeline,
     "sweep": cmd_sweep,
+    "compare": cmd_compare,
     "cluster": cmd_cluster,
-    "similarity": cmd_similarity,
+    "feature_similarity": cmd_feature_similarity,
     "contrast": cmd_contrast,
     "scan_individual": cmd_scan_individual,
     "top_activating": cmd_top_activating,
     "feature_activations": cmd_feature_activations,
+    "feature_context": cmd_feature_context,
     "steer": cmd_steer,
 }
 
@@ -1472,23 +1772,20 @@ def _batch_steer_queries(queries, info):
     return results, batch_log
 
 
-def run_project(project_name: str, queries: list[dict], defaults: argparse.Namespace,
-                run_name: str | None = None):
-    """Run multiple queries and write all outputs to a project folder."""
-    if run_name:
-        out_dir = Path(project_name) / run_name
-    else:
-        out_dir = Path(project_name)
+def run_project(project_name: str, queries: list[dict], defaults: argparse.Namespace):
+    """Run multiple queries and write one combined markdown file to a project folder."""
+    out_dir = Path(project_name)
     out_dir.mkdir(parents=True, exist_ok=True)
+    project_output = getattr(defaults, "project_output", None) or getattr(defaults, "output", None)
+    combined_path = _project_output_path(project_name, out_dir, project_output)
 
     total_q = len(queries)
-    all_blocks: list[str] = []  # for the combined .md
+    all_blocks: list[str] = []
 
     subtitle = f"{total_q} queries"
-    if run_name:
-        subtitle += f" · run: {run_name}"
     fmt.header_box(project_name, subtitle)
-    print(f"  {fmt.DIM}Output:  {out_dir}/{fmt.RESET}\n")
+    print(f"  {fmt.DIM}Project: {out_dir}/{fmt.RESET}")
+    print(f"  {fmt.DIM}Output:  {combined_path}{fmt.RESET}\n")
 
     # ── Pre-process: batch steer queries ──
     info = get_info()
@@ -1506,18 +1803,10 @@ def run_project(project_name: str, queries: list[dict], defaults: argparse.Names
         if i in batched_results:
             # Already computed in batch — use cached result
             md_lines, summary, elapsed = batched_results[i]
-            out_path = str(out_dir / f"{i+1:02d}_{mode}.md")
-            Path(out_path).write_text("\n".join(md_lines))
-
             label = f"query {i+1}: {mode}"
-            all_blocks.append(f"## {label}")
-            all_blocks.append("")
-            all_blocks.append("```md")
-            all_blocks.extend(md_lines)
-            all_blocks.append("```")
-            all_blocks.append("")
+            _append_project_block(all_blocks, label, md_lines)
 
-            fmt.step_batch(step_num, total_q, mode, summary, elapsed)
+            fmt.step_batch(step_num, total_q, mode, summary, elapsed, _extract_sample(md_lines))
             continue
 
         fn = _MODE_FN.get(mode)
@@ -1526,35 +1815,139 @@ def run_project(project_name: str, queries: list[dict], defaults: argparse.Names
             continue
 
         args = _make_args_from_query(query, defaults)
-        args.output = str(out_dir / f"{i+1:02d}_{mode}.md")
+        args.output = None
 
         t0 = time.time()
         md_lines, summary = fn(args)
         elapsed = time.time() - t0
 
-        Path(args.output).write_text("\n".join(md_lines))
-
         label = f"query {i+1}: {mode}"
-        all_blocks.append(f"## {label}")
-        all_blocks.append("")
-        all_blocks.append("```md")
-        all_blocks.extend(md_lines)
-        all_blocks.append("```")
-        all_blocks.append("")
+        _append_project_block(all_blocks, label, md_lines)
 
-        fmt.step_ok(step_num, total_q, mode, summary, elapsed)
+        fmt.step_ok(step_num, total_q, mode, summary, elapsed, _extract_sample(md_lines))
 
-    # Write combined project file
-    stem = run_name or project_name
     combined = [f"# {project_name}"]
-    if run_name:
-        combined.append(f"run: {run_name}")
     combined.extend([f"queries: {total_q}", ""])
     combined.extend(all_blocks)
-    combined_path = out_dir / f"{stem}.md"
-    combined_path.write_text("\n".join(combined))
+    _write_md(combined_path, combined)
 
     print(f"\n  {fmt.DIM}Combined output → {combined_path}{fmt.RESET}\n")
+
+
+def _query_from_args(args: argparse.Namespace) -> dict:
+    query = {"mode": args.mode}
+
+    if args.mode == "steer":
+        query.update({
+            "feature": args.feature,
+            "prompt": args.prompt,
+            "scale": args.scale,
+            "use_chat_template": args.use_chat_template,
+            "top_p": args.top_p,
+        })
+    elif args.mode == "keyword":
+        query.update({
+            "words": args.words,
+            "prompts": args.prompts,
+            "start": args.start,
+            "end": args.end,
+            "scale": args.scale,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+            "batch_size": args.batch_size,
+        })
+    elif args.mode == "analyze":
+        query.update({
+            "text": args.text,
+            "top_k": args.top_k,
+            "top_n": args.top_n,
+        })
+    elif args.mode == "sweep":
+        query.update({
+            "prompt": args.prompt,
+            "start": args.start,
+            "end": args.end,
+            "scale": args.scale,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+            "batch_size": args.batch_size,
+        })
+    elif args.mode == "pipeline":
+        query.update({
+            "text": args.text,
+            "words": args.words,
+            "prompts": args.prompts,
+            "top_k": args.top_k,
+            "top_n": args.top_n,
+            "scale": args.scale,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+            "batch_size": args.batch_size,
+        })
+    elif args.mode == "compare":
+        query.update({
+            "features": [int(f.strip()) for f in args.features.split(",")],
+            "prompt": args.prompt,
+            "scale": args.scale,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+        })
+    elif args.mode == "cluster":
+        query.update({
+            "prompt": args.prompt,
+            "start": args.start,
+            "end": args.end,
+            "min_cluster": args.min_cluster,
+            "scale": args.scale,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+            "batch_size": args.batch_size,
+        })
+    elif args.mode == "feature_similarity":
+        query.update({
+            "feature": args.feature,
+            "top_n": args.top_n,
+        })
+    elif args.mode == "contrast":
+        query.update({
+            "text_a": args.text_a,
+            "text_b": args.text_b,
+            "top_k": args.top_k,
+            "threshold": args.threshold,
+        })
+    elif args.mode == "scan_individual":
+        query.update({
+            "features": [int(f.strip()) for f in args.features.split(",")],
+            "prompt": args.prompt,
+            "scan_min": args.scan_min,
+            "scan_max": args.scan_max,
+            "scan_steps": args.scan_steps,
+            "use_chat_template": args.use_chat_template,
+            "temp": args.temp,
+            "max_tokens": args.max_tokens,
+        })
+    elif args.mode == "top_activating":
+        query.update({
+            "feature": args.feature,
+            "top_k": args.top_k,
+        })
+    elif args.mode == "feature_activations":
+        query.update({
+            "text": args.text,
+            "features": [int(f.strip()) for f in args.features.split(",")],
+            "use_chat_template": args.use_chat_template,
+        })
+    elif args.mode == "feature_context":
+        query.update({
+            "text": args.text,
+            "feature": args.feature,
+            "threshold": args.threshold,
+            "window": args.window,
+            "max_contexts": args.max_contexts,
+            "use_chat_template": args.use_chat_template,
+        })
+
+    return query
 
 
 # ═══════════════════════════════════════════════
@@ -1590,7 +1983,7 @@ def main():
         while i < len(argv):
             arg = argv[i]
             # keep flag + value pairs together
-            if arg in ("--project", "--run") and i + 1 < len(argv):
+            if arg == "--project" and i + 1 < len(argv):
                 new_argv.extend([arg, argv[i + 1]])
                 i += 2
             elif not arg.startswith("-") and inline_json is None:
@@ -1617,15 +2010,18 @@ def main():
     )
 
     # Project / batch args (top-level, before subcommand)
-    p.add_argument("--project", help="Project name — outputs go to a folder")
-    p.add_argument("--run", help="Run name within a project (outputs to runs/<project>/<run>/)")
+    p.add_argument("--project", help="Project folder for grouped or saved runs; recommended when writing markdown")
     p.add_argument("--batch", help="Path to JSON file with query array")
+    p.add_argument("--output", "-o", dest="project_output",
+                   help="Project markdown filename inside the project folder (recommended with --project)")
 
     sub = p.add_subparsers(dest="mode")
 
     # ── shared args ──
     def add_common(sp):
-        sp.add_argument("--output", "-o", help="Output file path")
+        sp.add_argument("--md", action="store_true", default=False,
+                        help="Write markdown output to a default .md file; for grouped runs prefer --project")
+        sp.add_argument("--output", "-o", help="Output file path; for grouped runs prefer --project --output")
         sp.add_argument("--scale", type=float, default=2.0, help="Steering scale (default: 2.0)")
         sp.add_argument("--temp", type=float, default=0.7, help="Sampling temperature")
         sp.add_argument("--max-tokens", type=int, default=64, help="Max tokens to generate")
@@ -1697,12 +2093,12 @@ def main():
                     help="Min features per cluster to show")
     sp.set_defaults(func=cmd_cluster)
 
-    # ── similarity ──
-    sp = sub.add_parser("similarity", help="Find nearest neighbor features in W_dec cosine space")
+    # ── feature_similarity ──
+    sp = sub.add_parser("feature_similarity", help="Find nearest neighbor features in W_dec cosine space")
     add_common(sp)
     sp.add_argument("--feature", "-f", type=int, required=True, help="Source feature index")
     sp.add_argument("--top-n", type=int, default=20, help="Number of neighbors to return")
-    sp.set_defaults(func=cmd_similarity)
+    sp.set_defaults(func=cmd_feature_similarity)
 
     # ── contrast ──
     sp = sub.add_parser("contrast", help="Diff features between two texts (A-only, B-only, shared)")
@@ -1744,8 +2140,26 @@ def main():
     sp.add_argument("--use-chat-template", action="store_true", default=False)
     sp.set_defaults(func=lambda a: _cli_feature_activations(a))
 
+    # ── feature_context ──
+    sp = sub.add_parser("feature_context",
+                        help="Show local context windows where one feature fires")
+    add_common(sp)
+    sp.add_argument("--text", "-t", required=True, help="Input text")
+    sp.add_argument("--feature", "-f", type=int, required=True, help="Feature ID")
+    sp.add_argument("--threshold", type=float, default=0.0,
+                    help="Min activation to count as firing")
+    sp.add_argument("--window", type=int, default=12,
+                    help="Tokens of left/right context to display")
+    sp.add_argument("--max-contexts", type=int, default=20,
+                    help="Max firing contexts to return")
+    sp.add_argument("--use-chat-template", action="store_true", default=False)
+    sp.set_defaults(func=cmd_feature_context)
+
     # ── Parse ──
     args = p.parse_args(argv)
+
+    if args.project and getattr(args, "project_output", None) and not getattr(args, "output", None):
+        args.output = args.project_output
 
     if args.project:
         # Project mode — load queries from --batch file or inline JSON
@@ -1760,14 +2174,15 @@ def main():
         elif inline_json is not None:
             queries = inline_json
 
-        if not queries:
-            print("[ERROR] --project requires either inline JSON or --batch <file>")
+        if queries is not None:
+            if not isinstance(queries, list):
+                queries = [queries]
+            run_project(args.project, queries, args)
+        elif args.mode:
+            run_project(args.project, [_query_from_args(args)], args)
+        else:
+            print("[ERROR] --project requires either a subcommand, inline JSON, or --batch <file>")
             sys.exit(1)
-
-        if not isinstance(queries, list):
-            queries = [queries]
-
-        run_project(args.project, queries, args, run_name=getattr(args, 'run', None))
     elif args.mode:
         args.func(args)
     else:
