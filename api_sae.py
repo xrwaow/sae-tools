@@ -28,7 +28,7 @@ from infer_sae import load_sae, load_model
 from train_sae import TrainConfig, SparseAutoencoder, find_layers, get_hook_target
 
 # Max features per batched model.generate() call — tune to your VRAM
-GPU_BATCH = 512 #128
+GPU_BATCH = 64 #512 #128
 
 
 # ──────────────────────────────────────────────
@@ -39,6 +39,7 @@ class AnalyzeRequest(BaseModel):
     text: str
     top_k: int = Field(default=10, ge=1, le=200, description="Features per token to return")
     use_chat_template: bool = False
+    enable_thinking: bool = False
     token_positions: bool = Field(default=False, description="Return per-feature token position breakdown")
 
 
@@ -68,6 +69,7 @@ class SteerRequest(BaseModel):
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     use_chat_template: bool = False
+    enable_thinking: bool = False
     top_p: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
@@ -86,6 +88,7 @@ class MultiSteerRequest(BaseModel):
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     use_chat_template: bool = False
+    enable_thinking: bool = False
     top_p: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
@@ -98,6 +101,7 @@ class ScanSteerRequest(BaseModel):
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     use_chat_template: bool = False
+    enable_thinking: bool = False
     top_p: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
@@ -108,6 +112,7 @@ class BatchSteerRequest(BaseModel):
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     use_chat_template: bool = False
+    enable_thinking: bool = False
     top_p: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
@@ -126,6 +131,7 @@ class AnalyzeBatchRequest(BaseModel):
     texts: list[str]
     top_k: int = Field(default=10, ge=1, le=200)
     use_chat_template: bool = False
+    enable_thinking: bool = False
 
 
 class FeatureSimilarityRequest(BaseModel):
@@ -139,12 +145,14 @@ class ContrastRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=200)
     threshold: float = Field(default=0.0, description="Min activation to count as firing")
     use_chat_template: bool = False
+    enable_thinking: bool = False
 
 
 class FeatureActivationsRequest(BaseModel):
     text: str
     features: list[int] = Field(description="Feature indices to check")
     use_chat_template: bool = False
+    enable_thinking: bool = False
 
 
 class FeatureContextRequest(BaseModel):
@@ -154,11 +162,12 @@ class FeatureContextRequest(BaseModel):
     window: int = Field(default=12, ge=0, le=200, description="Tokens of left/right context to include")
     max_contexts: int = Field(default=20, ge=1, le=200, description="Maximum firing contexts to return")
     use_chat_template: bool = False
+    enable_thinking: bool = False
 
 
 class TopActivatingRequest(BaseModel):
     feature: int = Field(ge=0, description="SAE feature index")
-    top_k: int = Field(default=50, ge=1, le=500, description="Number of top tokens to return")
+    top_k: int | None = Field(default=None, ge=1, le=500, description="Number of top tokens to return; defaults to SAE training k")
 
 
 class ScanIndividualRequest(BaseModel):
@@ -170,6 +179,7 @@ class ScanIndividualRequest(BaseModel):
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     use_chat_template: bool = False
+    enable_thinking: bool = False
     top_p: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
@@ -218,16 +228,45 @@ app = FastAPI(
 )
 
 
-def _prepare_text(text: str, use_chat_template: bool) -> str:
+def _resolve_chat_template_options(
+    use_chat_template: bool,
+    enable_thinking: bool,
+    context: str = "request",
+) -> tuple[bool, bool]:
+    if enable_thinking and not use_chat_template:
+        print(
+            f"  [warn] {context}: enable_thinking=True requires use_chat_template=True; enabling chat template."
+        )
+        use_chat_template = True
+    return use_chat_template, enable_thinking
+
+
+def _prepare_text(text: str, use_chat_template: bool, enable_thinking: bool = False) -> str:
+    use_chat_template, enable_thinking = _resolve_chat_template_options(
+        use_chat_template,
+        enable_thinking,
+        context="prompt preparation",
+    )
     if not use_chat_template:
         return text
     messages = [{"role": "user", "content": text}]
-    return S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    rendered = S.tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        chat_template_kwargs={"enable_thinking": enable_thinking},
+    )
+    if not enable_thinking:
+        stripped = rendered.rstrip()
+        if stripped.endswith("<think>"):
+            return stripped + "  </think>\n"
+        return rendered + "<think>  </think>\n"
+    return rendered
 
 
-def _collect_model_activations(text: str, use_chat_template: bool):
+def _collect_model_activations(text: str, use_chat_template: bool, enable_thinking: bool = False):
     device = S.device
-    prepared_text = _prepare_text(text, use_chat_template)
+    prepared_text = _prepare_text(text, use_chat_template, enable_thinking)
     inputs = S.tokenizer(prepared_text, return_tensors="pt").to(device)
     token_ids = inputs.input_ids[0]
     tokens = [S.tokenizer.decode(tid) for tid in token_ids]
@@ -252,7 +291,11 @@ def _collect_model_activations(text: str, use_chat_template: bool):
 
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze(req: AnalyzeRequest):
-    token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
+    token_ids, tokens, activations = _collect_model_activations(
+        req.text,
+        req.use_chat_template,
+        req.enable_thinking,
+    )
     x_hat, acts, _pre = S.sae(activations)
     recon_loss = (activations - x_hat).pow(2).sum(-1)
     cos_sim = F.cosine_similarity(activations, x_hat, dim=-1)
@@ -326,7 +369,11 @@ async def feature_context(req: FeatureContextRequest):
             content={"detail": f"feature must be in [0, {S.cfg.d_sae})"},
         )
 
-    _token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
+    _token_ids, tokens, activations = _collect_model_activations(
+        req.text,
+        req.use_chat_template,
+        req.enable_thinking,
+    )
     _x_hat, acts, _pre = S.sae(activations)
 
     feat_column = acts[:, req.feature]
@@ -405,10 +452,7 @@ async def steer(req: SteerRequest):
             return (h,) + out[1:]
         return h
 
-    prompt = req.prompt
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": prompt}]
-        prompt = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = _prepare_text(req.prompt, req.use_chat_template, req.enable_thinking)
 
     inputs = S.tokenizer(prompt, return_tensors="pt").to(device)
     prompt_len = inputs.input_ids.shape[1]
@@ -466,10 +510,7 @@ async def steer_multi(req: MultiSteerRequest):
             return (h,) + out[1:]
         return h
 
-    prompt = req.prompt
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": prompt}]
-        prompt = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = _prepare_text(req.prompt, req.use_chat_template, req.enable_thinking)
 
     inputs = S.tokenizer(prompt, return_tensors="pt").to(device)
     prompt_len = inputs.input_ids.shape[1]
@@ -516,10 +557,7 @@ async def steer_multi_scan(req: ScanSteerRequest):
     import numpy as np
     scales = [round(float(x), 4) for x in np.linspace(req.scan_min, req.scan_max, req.scan_steps)]
 
-    prompt = req.prompt
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": prompt}]
-        prompt = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = _prepare_text(req.prompt, req.use_chat_template, req.enable_thinking)
 
     # Base direction: sum of feature directions weighted by their base scales
     base_direction = torch.zeros(S.cfg.d_model, device=device, dtype=torch.float32)
@@ -576,10 +614,7 @@ async def steer_multi_scan_individual(req: ScanIndividualRequest):
     import numpy as np
     scales = [round(float(x), 4) for x in np.linspace(req.scan_min, req.scan_max, req.scan_steps)]
 
-    prompt = req.prompt
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": prompt}]
-        prompt = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = _prepare_text(req.prompt, req.use_chat_template, req.enable_thinking)
 
     feat_indices = req.features
     n_feats = len(feat_indices)
@@ -646,10 +681,7 @@ async def steer_batch(req: BatchSteerRequest):
             content={"detail": f"feature indices must be in [0, {S.cfg.d_sae}), got: {bad}"},
         )
 
-    prompt = req.prompt
-    if req.use_chat_template:
-        messages = [{"role": "user", "content": prompt}]
-        prompt = S.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = _prepare_text(req.prompt, req.use_chat_template, req.enable_thinking)
 
     results: list[BatchSteerResult] = []
 
@@ -705,8 +737,12 @@ async def analyze_batch(req: AnalyzeBatchRequest):
     out = []
     async with S.gpu_lock:
         for text in req.texts:
-            sub = AnalyzeRequest(text=text, top_k=req.top_k,
-                                 use_chat_template=req.use_chat_template)
+            sub = AnalyzeRequest(
+                text=text,
+                top_k=req.top_k,
+                use_chat_template=req.use_chat_template,
+                enable_thinking=req.enable_thinking,
+            )
             result = await analyze(sub)
             out.append(result)
     return out
@@ -744,9 +780,11 @@ async def feature_similarity(req: FeatureSimilarityRequest):
 async def contrast(req: ContrastRequest):
     """Run analyze on two texts and return the diff."""
     sub_a = AnalyzeRequest(text=req.text_a, top_k=req.top_k,
-                           use_chat_template=req.use_chat_template)
+                           use_chat_template=req.use_chat_template,
+                           enable_thinking=req.enable_thinking)
     sub_b = AnalyzeRequest(text=req.text_b, top_k=req.top_k,
-                           use_chat_template=req.use_chat_template)
+                           use_chat_template=req.use_chat_template,
+                           enable_thinking=req.enable_thinking)
 
     async with S.gpu_lock:
         res_a = await analyze(sub_a)
@@ -812,7 +850,11 @@ async def feature_activations(req: FeatureActivationsRequest):
             content={"detail": f"feature indices must be in [0, {S.cfg.d_sae}), got: {bad}"},
         )
 
-    _token_ids, tokens, activations = _collect_model_activations(req.text, req.use_chat_template)
+    _token_ids, tokens, activations = _collect_model_activations(
+        req.text,
+        req.use_chat_template,
+        req.enable_thinking,
+    )
     _x_hat, acts, _pre = S.sae(activations)
 
     feat_idx = torch.tensor(req.features, dtype=torch.long, device=S.device)
@@ -856,33 +898,63 @@ async def top_activating(req: TopActivatingRequest):
             content={"detail": f"feature must be < d_sae ({S.cfg.d_sae})"},
         )
 
-    direction = S.dec_normed[req.feature]  # [d_model]
+    top_k = req.top_k if req.top_k is not None else getattr(S.cfg, "k", 32)
 
-    # Project onto embedding space: which tokens align with this direction?
-    embeddings = S.model.get_input_embeddings().weight.detach().float()  # [vocab, d_model]
-    # Normalize embeddings for cosine similarity
-    emb_normed = embeddings / embeddings.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-    scores = emb_normed @ direction  # [vocab]
+    embeddings = S.model.get_input_embeddings().weight.detach()
+    direction = S.dec_normed[req.feature].to(embeddings.device, dtype=torch.float32)
+    vocab_size = embeddings.shape[0]
+    chunk_size = 4096
 
-    topk = scores.topk(req.top_k)
-    botk = scores.topk(req.top_k, largest=False)
+    top_values = torch.empty(0, dtype=torch.float32)
+    top_indices = torch.empty(0, dtype=torch.long)
+    bottom_values = torch.empty(0, dtype=torch.float32)
+    bottom_indices = torch.empty(0, dtype=torch.long)
+
+    with torch.no_grad():
+        for start in range(0, vocab_size, chunk_size):
+            end = min(start + chunk_size, vocab_size)
+            chunk = embeddings[start:end].float()
+            chunk_normed = chunk / chunk.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            chunk_scores = (chunk_normed @ direction).cpu()
+            chunk_indices = torch.arange(start, end, dtype=torch.long)
+
+            local_top_values, local_top_pos = chunk_scores.topk(min(top_k, chunk_scores.numel()))
+            local_top_indices = chunk_indices[local_top_pos]
+            top_values = torch.cat([top_values, local_top_values])
+            top_indices = torch.cat([top_indices, local_top_indices])
+            if top_values.numel() > top_k:
+                keep = top_values.topk(top_k)
+                top_values = keep.values
+                top_indices = top_indices[keep.indices]
+
+            local_bottom_values, local_bottom_pos = chunk_scores.topk(min(top_k, chunk_scores.numel()), largest=False)
+            local_bottom_indices = chunk_indices[local_bottom_pos]
+            bottom_values = torch.cat([bottom_values, local_bottom_values])
+            bottom_indices = torch.cat([bottom_indices, local_bottom_indices])
+            if bottom_values.numel() > top_k:
+                keep = bottom_values.topk(top_k, largest=False)
+                bottom_values = keep.values
+                bottom_indices = bottom_indices[keep.indices]
+
+    top_order = top_values.argsort(descending=True)
+    bottom_order = bottom_values.argsort()
 
     top_tokens = []
-    for i in range(req.top_k):
-        tid = topk.indices[i].item()
+    for i in range(top_k):
+        tid = top_indices[top_order[i]].item()
         top_tokens.append({
             "token_id": tid,
             "token": S.tokenizer.decode([tid]),
-            "score": round(topk.values[i].item(), 5),
+            "score": round(top_values[top_order[i]].item(), 5),
         })
 
     bottom_tokens = []
-    for i in range(req.top_k):
-        tid = botk.indices[i].item()
+    for i in range(top_k):
+        tid = bottom_indices[bottom_order[i]].item()
         bottom_tokens.append({
             "token_id": tid,
             "token": S.tokenizer.decode([tid]),
-            "score": round(botk.values[i].item(), 5),
+            "score": round(bottom_values[bottom_order[i]].item(), 5),
         })
 
     return {
@@ -905,7 +977,7 @@ async def info():
         "hook_point": cfg.hook_point,
         "d_model": cfg.d_model,
         "d_sae": cfg.d_sae,
-        "k": cfg.k,
+        "k": getattr(cfg, "k", 32),
         "device": S.device,
     }
 
@@ -926,10 +998,11 @@ def main():
 
     print(f"\n  Loading SAE from {args.checkpoint} …")
     S.sae, S.cfg = load_sae(args.checkpoint, args.device)
-    print(f"  SAE: {S.cfg.d_model} → {S.cfg.d_sae}  (k={S.cfg.k})")
+    sae_k = getattr(S.cfg, "k", 32)
+    print(f"  SAE: {S.cfg.d_model} → {S.cfg.d_sae}  (k={sae_k})")
 
-    print(f"  Loading {S.cfg.model_id} …")
-    S.model, S.tokenizer = load_model(S.cfg.model_id, args.device)
+    print(f"  Loading {S.cfg.model_id} in 8-bit …")
+    S.model, S.tokenizer = load_model(S.cfg.model_id, args.device, load_in_8bit=True)
 
     S.layers = find_layers(S.model)
     S.hook_target = get_hook_target(

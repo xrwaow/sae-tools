@@ -36,6 +36,9 @@ Server CLI:
 - Feature indices must be in `[0, d_sae)`.
 - `use_chat_template=false` means the input string is sent raw.
 - `use_chat_template=true` means the input is wrapped as one user message via the model tokenizer chat template.
+- `enable_thinking=false` by default on chat-template requests.
+- In this server, when `use_chat_template=true` and `enable_thinking=false`, the prompt is forced to start the assistant turn with `<think>  </think>` so reasoning stays empty even though the current Qwen3.5 tokenizer template emits `<think>` unconditionally.
+- If `enable_thinking=true` is sent with `use_chat_template=false`, the server warns and enables chat templating automatically.
 - Steering uses normalized SAE decoder rows as residual-stream directions.
 - Batched generation is serialized with a GPU lock to avoid concurrent GPU use.
 - `temperature=0` disables sampling; otherwise sampling uses `temperature` and usually `top_p`.
@@ -84,6 +87,7 @@ Request:
   "text": "The Golden Gate Bridge is beautiful",
   "top_k": 10,
   "use_chat_template": false,
+  "enable_thinking": false,
   "token_positions": false
 }
 ```
@@ -105,7 +109,8 @@ Request:
 {
   "texts": ["text one", "text two"],
   "top_k": 10,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -121,7 +126,8 @@ Request:
 {
   "text": "The Golden Gate Bridge is beautiful",
   "features": [7729, 3674, 512],
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -145,7 +151,8 @@ Request:
   "threshold": 0.1,
   "window": 10,
   "max_contexts": 8,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -164,9 +171,11 @@ Request:
 ```json
 {
   "feature": 7729,
-  "top_k": 50
+  "top_k": 32
 }
 ```
+
+If `top_k` is omitted, the server uses the SAE training `k` stored in the checkpoint metadata, or `32` if that metadata is missing.
 
 Response fields:
 
@@ -189,7 +198,8 @@ Request:
   "max_new_tokens": 64,
   "temperature": 0.7,
   "top_p": 0.9,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -208,7 +218,8 @@ Request:
   "max_new_tokens": 64,
   "temperature": 0.7,
   "top_p": 0.9,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -235,7 +246,8 @@ Request:
   "max_new_tokens": 64,
   "temperature": 0.7,
   "top_p": 0.9,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -257,7 +269,8 @@ Request:
   "max_new_tokens": 64,
   "temperature": 0.7,
   "top_p": 0.9,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -279,7 +292,8 @@ Request:
   "max_new_tokens": 64,
   "temperature": 0.7,
   "top_p": 0.9,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -312,7 +326,8 @@ Request:
   "text_b": "I disagree with your assessment.",
   "top_k": 10,
   "threshold": 0.0,
-  "use_chat_template": false
+  "use_chat_template": false,
+  "enable_thinking": false
 }
 ```
 
@@ -397,10 +412,14 @@ The current CLI exposes `--use-chat-template` only for these modes:
 - `feature_activations`
 - `feature_context`
 
+Those same modes also expose `--enable-thinking`, which defaults to `false`.
+If you pass `--enable-thinking` without `--use-chat-template`, the CLI warns and turns chat templating on automatically.
+
 Examples:
 
 ```bash
 uv run python search_features.py steer --feature 5196 --scale 2.0 --prompt "Tell me about yourself." --use-chat-template
+uv run python search_features.py steer --feature 5196 --scale 2.0 --prompt "Tell me about yourself." --use-chat-template --enable-thinking
 uv run python search_features.py scan_individual --features 5196,7729 --prompt "Tell me about yourself." --scan-min -3 --scan-max 3 --scan-steps 7 --use-chat-template
 uv run python search_features.py feature_activations --text "Tell me about yourself." --features 5196,7729 --use-chat-template
 uv run python search_features.py feature_context --feature 5196 --text "Tell me about yourself." --threshold 0.1 --use-chat-template
@@ -506,11 +525,11 @@ Fields accepted in project-mode JSON are the same ones assembled in `_make_args_
 - `cluster`: `prompt`, `start`, `end`, `min_cluster`
 - `feature_similarity`: `feature`, `top_n`
 - `contrast`: `text_a`, `text_b`, `top_k`, `threshold`
-- `scan_individual`: `features`, `prompt`, `scan_min`, `scan_max`, `scan_steps`, `use_chat_template`
+- `scan_individual`: `features`, `prompt`, `scan_min`, `scan_max`, `scan_steps`, `use_chat_template`, `enable_thinking`
 - `top_activating`: `feature`, `top_k`
-- `feature_activations`: `text`, `features`, `use_chat_template`
-- `feature_context`: `text`, `feature`, `threshold`, `window`, `max_contexts`, `use_chat_template`
-- `steer`: `feature`, `prompt`, `scale`, `use_chat_template`, `top_p`
+- `feature_activations`: `text`, `features`, `use_chat_template`, `enable_thinking`
+- `feature_context`: `text`, `feature`, `threshold`, `window`, `max_contexts`, `use_chat_template`, `enable_thinking`
+- `steer`: `feature`, `prompt`, `scale`, `use_chat_template`, `enable_thinking`, `top_p`
 
 Project-mode batching behavior:
 

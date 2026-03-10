@@ -69,18 +69,33 @@ def load_sae(path: str, device: str = "cuda"):
     return sae, cfg
 
 
-def load_model(model_id: str, device: str = "cuda"):
+def load_model(model_id: str, device: str = "cuda", load_in_8bit: bool = False):
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    model_kwargs = {
+        "device_map": device,
+        "dtype": torch.bfloat16,
+    }
+    if load_in_8bit:
+        try:
+            from transformers import TorchAoConfig
+            model_kwargs["quantization_config"] = TorchAoConfig("int8_weight_only")
+        except Exception as exc:
+            raise RuntimeError(
+                "8-bit loading requires torchao via Transformers TorchAoConfig. "
+                "Install torchao, or call load_model(..., load_in_8bit=False)."
+            ) from exc
+
     try:
         model = AutoModelForCausalLM.from_pretrained(
-            model_id, torch_dtype=torch.bfloat16, device_map=device,
+            model_id, **model_kwargs,
         )
     except (ValueError, KeyError):
         from transformers import AutoModel
         model = AutoModel.from_pretrained(
-            model_id, torch_dtype=torch.bfloat16, device_map=device,
+            model_id, **model_kwargs,
         )
     model.eval()
     for p in model.parameters():

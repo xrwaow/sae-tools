@@ -44,7 +44,7 @@ import cli_formatting as fmt
 
 BASE = "http://localhost:8000"
 TIMEOUT = 300
-BATCH_SIZE = 1#8#64#128#256#512 # 256  # features per /steer_batch call — tune to your GPU VRAM / speed
+BATCH_SIZE = 64#8#64#128#256#512 # 256  # features per /steer_batch call — tune to your GPU VRAM / speed
 
 
 # ─── API helpers ──────────────────────────────
@@ -99,13 +99,18 @@ def get_info() -> dict:
 
 
 def steer(prompt: str, feature: int, scale: float = 2.0,
-          max_tokens: int = 64, temp: float = 0.7) -> str | None:
+                    max_tokens: int = 64, temp: float = 0.7,
+                    use_chat_template: bool = False, enable_thinking: bool = False,
+                    top_p: float = 0.9) -> str | None:
     data = api_post("/steer", {
         "prompt": prompt,
         "feature": feature,
         "scale": scale,
         "max_new_tokens": max_tokens,
         "temperature": temp,
+                "use_chat_template": use_chat_template,
+                "enable_thinking": enable_thinking,
+                "top_p": top_p,
     })
     return data["generated"] if data else None
 
@@ -144,7 +149,8 @@ def analyze_batch(texts: list[str], top_k: int = 20) -> list[dict] | None:
 
 def feature_context_api(text: str, feature: int, threshold: float = 0.0,
                         window: int = 12, max_contexts: int = 20,
-                        use_chat_template: bool = False) -> dict | None:
+                        use_chat_template: bool = False,
+                        enable_thinking: bool = False) -> dict | None:
     return api_post("/feature_context", {
         "text": text,
         "feature": feature,
@@ -152,6 +158,7 @@ def feature_context_api(text: str, feature: int, threshold: float = 0.0,
         "window": window,
         "max_contexts": max_contexts,
         "use_chat_template": use_chat_template,
+        "enable_thinking": enable_thinking,
     })
 
 
@@ -216,6 +223,19 @@ def _context_hits(context_tokens: list[dict], threshold: float) -> list[str]:
         if tok["activation"] > threshold:
             hits.append(f"{tok['position']}:{repr(_display_token(tok['token']))}={tok['activation']:.3f}")
     return hits
+
+
+def _resolve_chat_template_flags(
+    use_chat_template: bool,
+    enable_thinking: bool,
+    mode: str,
+) -> tuple[bool, bool]:
+    if enable_thinking and not use_chat_template:
+        print(
+            f"  {fmt.WARN}[WARN]{fmt.RESET} {mode}: --enable-thinking requires --use-chat-template; enabling chat template."
+        )
+        use_chat_template = True
+    return use_chat_template, enable_thinking
 
 
 def _maybe_write_md(args, md_lines: list[str], stem: str) -> str | None:
@@ -1050,6 +1070,8 @@ def cmd_scan_individual(args):
     max_tokens = args.max_tokens
     temp = args.temp
     use_chat = getattr(args, 'use_chat_template', False)
+    enable_thinking = getattr(args, 'enable_thinking', False)
+    use_chat, enable_thinking = _resolve_chat_template_flags(use_chat, enable_thinking, "scan_individual")
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
 
@@ -1059,6 +1081,8 @@ def cmd_scan_individual(args):
         fmt.kv("scale range", f"[{scan_min}, {scan_max}] in {scan_steps} steps")
         fmt.kv("prompt", fmt.trunc(prompt))
         fmt.kv("chat_template", "yes" if use_chat else "no")
+        if use_chat:
+            fmt.kv("enable_thinking", "yes" if enable_thinking else "no")
         print()
 
     SCAN_CHUNK = 32  # features per HTTP call for parallel pipelining
@@ -1078,6 +1102,7 @@ def cmd_scan_individual(args):
             "max_new_tokens": max_tokens,
             "temperature": temp,
             "use_chat_template": use_chat,
+            "enable_thinking": enable_thinking,
         }
 
         def _post_chunk(chunk):
@@ -1114,6 +1139,7 @@ def cmd_scan_individual(args):
             "max_new_tokens": max_tokens,
             "temperature": temp,
             "use_chat_template": use_chat,
+            "enable_thinking": enable_thinking,
         })
 
         if show_progress:
@@ -1136,6 +1162,7 @@ def cmd_scan_individual(args):
         f"prompt: {prompt}",
         f"scale_range: [{scan_min}, {scan_max}] steps={scan_steps}",
         f"use_chat_template: {use_chat}",
+        f"enable_thinking: {enable_thinking}",
         "",
     ]
 
@@ -1178,6 +1205,8 @@ def cmd_steer(args):
     max_tokens = getattr(args, 'max_tokens', 64)
     temp = getattr(args, 'temp', 0.7)
     use_chat = getattr(args, 'use_chat_template', False)
+    enable_thinking = getattr(args, 'enable_thinking', False)
+    use_chat, enable_thinking = _resolve_chat_template_flags(use_chat, enable_thinking, "steer")
     top_p = getattr(args, 'top_p', 0.9)
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
@@ -1187,6 +1216,8 @@ def cmd_steer(args):
         fmt.kv("model", info['model_id'])
         fmt.kv("prompt", fmt.trunc(prompt))
         fmt.kv("chat_template", "yes" if use_chat else "no")
+        if use_chat:
+            fmt.kv("enable_thinking", "yes" if enable_thinking else "no")
         fmt.kv("temp / top_p", f"{temp} / {top_p}")
         print()
 
@@ -1201,6 +1232,7 @@ def cmd_steer(args):
         "max_new_tokens": max_tokens,
         "temperature": temp,
         "use_chat_template": use_chat,
+        "enable_thinking": enable_thinking,
         "top_p": top_p,
     })
 
@@ -1216,7 +1248,10 @@ def cmd_steer(args):
 
     if not quiet:
         fmt.section("output")
-        print(f"  {generated[:300]}")
+        if getattr(args, "output", None) or getattr(args, "md", False):
+            print(f"  {generated[:300]}")
+        else:
+            print(generated)
 
     md = [
         "# steer",
@@ -1224,6 +1259,7 @@ def cmd_steer(args):
         f"scale: {scale}",
         f"prompt: {repr(prompt)}",
         f"use_chat_template: {use_chat}",
+        f"enable_thinking: {enable_thinking}",
         f"model: {info['model_id']}",
         "",
         "## output",
@@ -1249,7 +1285,7 @@ def cmd_top_activating(args):
     """Find vocabulary tokens most aligned with a feature's decoder direction."""
     info = get_info()
     feature = args.feature
-    top_k = args.top_k
+    top_k = args.top_k if args.top_k is not None else info.get("k", 32)
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
 
@@ -1316,6 +1352,8 @@ def cmd_feature_activations(args):
     text = args.text
     features = args.features
     use_chat = getattr(args, 'use_chat_template', False)
+    enable_thinking = getattr(args, 'enable_thinking', False)
+    use_chat, enable_thinking = _resolve_chat_template_flags(use_chat, enable_thinking, "feature_activations")
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
 
@@ -1334,6 +1372,7 @@ def cmd_feature_activations(args):
         "text": text,
         "features": features,
         "use_chat_template": use_chat,
+        "enable_thinking": enable_thinking,
     })
 
     if show_progress:
@@ -1355,6 +1394,7 @@ def cmd_feature_activations(args):
         f"text: {text}",
         f"model: {info['model_id']}",
         f"use_chat_template: {use_chat}",
+        f"enable_thinking: {enable_thinking}",
         "",
     ]
 
@@ -1401,6 +1441,8 @@ def cmd_feature_context(args):
     window = args.window
     max_contexts = args.max_contexts
     use_chat = getattr(args, 'use_chat_template', False)
+    enable_thinking = getattr(args, 'enable_thinking', False)
+    use_chat, enable_thinking = _resolve_chat_template_flags(use_chat, enable_thinking, "feature_context")
     quiet = getattr(args, '_quiet', False)
     show_progress = not quiet or getattr(args, '_show_progress', False)
 
@@ -1415,6 +1457,7 @@ def cmd_feature_context(args):
         window=window,
         max_contexts=max_contexts,
         use_chat_template=use_chat,
+        enable_thinking=enable_thinking,
     )
 
     if show_progress:
@@ -1467,6 +1510,7 @@ def cmd_feature_context(args):
         f"window: {window}",
         f"max_contexts: {max_contexts}",
         f"use_chat_template: {use_chat}",
+        f"enable_thinking: {enable_thinking}",
         f"total_activation: {data['total_activation']:.5f}",
         f"max_activation: {data['max_activation']:.5f}",
         f"firing_tokens: {data['firing_tokens']}",
@@ -1568,17 +1612,19 @@ def _make_args_from_query(query: dict, defaults: argparse.Namespace) -> argparse
         args.scan_max = query.get("scan_max", 5.0)
         args.scan_steps = query.get("scan_steps", 11)
         args.use_chat_template = query.get("use_chat_template", False)
+        args.enable_thinking = query.get("enable_thinking", False)
     elif mode == "compare":
         features = query["features"]
         args.features = features if isinstance(features, list) else str(features)
         args.prompt = query.get("prompt", "Today, I want to talk about")
     elif mode == "top_activating":
         args.feature = query["feature"]
-        args.top_k = query.get("top_k", 50)
+        args.top_k = query.get("top_k")
     elif mode == "feature_activations":
         args.text = query["text"]
         args.features = query["features"]
         args.use_chat_template = query.get("use_chat_template", False)
+        args.enable_thinking = query.get("enable_thinking", False)
     elif mode == "feature_context":
         args.text = query["text"]
         args.feature = query["feature"]
@@ -1586,11 +1632,13 @@ def _make_args_from_query(query: dict, defaults: argparse.Namespace) -> argparse
         args.window = query.get("window", 12)
         args.max_contexts = query.get("max_contexts", 20)
         args.use_chat_template = query.get("use_chat_template", False)
+        args.enable_thinking = query.get("enable_thinking", False)
     elif mode == "steer":
         args.feature = query["feature"]
         args.prompt = query.get("prompt", "Today, I want to talk about")
         args.scale = query.get("scale", 2.0)
         args.use_chat_template = query.get("use_chat_template", False)
+        args.enable_thinking = query.get("enable_thinking", False)
         args.top_p = query.get("top_p", 0.9)
 
     return args
@@ -1627,7 +1675,7 @@ def _is_linspace(scales: list[float]) -> bool:
     return all(abs(scales[i] - (scales[0] + i * step)) < 1e-6 for i in range(n))
 
 
-def _build_steer_md(feature, scale, prompt, use_chat, info, generated):
+def _build_steer_md(feature, scale, prompt, use_chat, enable_thinking, info, generated):
     """Build markdown output for a single steer result."""
     return [
         "# steer",
@@ -1635,6 +1683,7 @@ def _build_steer_md(feature, scale, prompt, use_chat, info, generated):
         f"scale: {scale}",
         f"prompt: {repr(prompt)}",
         f"use_chat_template: {use_chat}",
+        f"enable_thinking: {enable_thinking}",
         f"model: {info['model_id']}",
         "",
         "## output",
@@ -1665,6 +1714,7 @@ def _batch_steer_queries(queries, info):
     def _shared_key(q):
         return (
             q.get("use_chat_template", False),
+            q.get("enable_thinking", False),
             q.get("max_tokens", 64),
             q.get("temp", 0.7),
             q.get("top_p", 0.9),
@@ -1685,7 +1735,7 @@ def _batch_steer_queries(queries, info):
             continue  # can't represent as linspace, skip
 
         prompt, feature = key[0], key[1]
-        use_chat, max_tokens, temp, top_p = key[2:]
+        use_chat, enable_thinking, max_tokens, temp, top_p = key[2:]
         sorted_scales = sorted(scales)
         indices = [idx for idx, _ in entries]
 
@@ -1699,6 +1749,7 @@ def _batch_steer_queries(queries, info):
             "max_new_tokens": max_tokens,
             "temperature": temp,
             "use_chat_template": use_chat,
+            "enable_thinking": enable_thinking,
             "top_p": top_p,
         })
         elapsed = time.time() - t0
@@ -1713,7 +1764,7 @@ def _batch_steer_queries(queries, info):
         per_elapsed = elapsed / len(entries)
         for idx, scale in entries:
             generated = scale_to_gen.get(round(scale, 6), "(failed)")
-            md = _build_steer_md(feature, scale, prompt, use_chat, info, generated)
+            md = _build_steer_md(feature, scale, prompt, use_chat, enable_thinking, info, generated)
             results[idx] = (md, f"feat {feature} × {scale}", per_elapsed)
             used.add(idx)
 
@@ -1737,7 +1788,7 @@ def _batch_steer_queries(queries, info):
             continue
 
         prompt, scale = key[0], key[1]
-        use_chat, max_tokens, temp, top_p = key[2:]
+        use_chat, enable_thinking, max_tokens, temp, top_p = key[2:]
         features = [f for _, f in entries]
         indices = [i for i, _ in entries]
 
@@ -1749,6 +1800,8 @@ def _batch_steer_queries(queries, info):
             "max_new_tokens": max_tokens,
             "temperature": temp,
             "use_chat_template": use_chat,
+            "enable_thinking": enable_thinking,
+            "top_p": top_p,
         })
         elapsed = time.time() - t0
 
@@ -1759,7 +1812,7 @@ def _batch_steer_queries(queries, info):
         per_elapsed = elapsed / len(entries)
         for idx, feature in entries:
             generated = feat_to_gen.get(feature, "(failed)")
-            md = _build_steer_md(feature, scale, prompt, use_chat, info, generated)
+            md = _build_steer_md(feature, scale, prompt, use_chat, enable_thinking, info, generated)
             results[idx] = (md, f"feat {feature} × {scale}", per_elapsed)
             used.add(idx)
 
@@ -1843,6 +1896,7 @@ def _query_from_args(args: argparse.Namespace) -> dict:
             "prompt": args.prompt,
             "scale": args.scale,
             "use_chat_template": args.use_chat_template,
+            "enable_thinking": args.enable_thinking,
             "top_p": args.top_p,
         })
     elif args.mode == "keyword":
@@ -1923,6 +1977,7 @@ def _query_from_args(args: argparse.Namespace) -> dict:
             "scan_max": args.scan_max,
             "scan_steps": args.scan_steps,
             "use_chat_template": args.use_chat_template,
+            "enable_thinking": args.enable_thinking,
             "temp": args.temp,
             "max_tokens": args.max_tokens,
         })
@@ -1936,6 +1991,7 @@ def _query_from_args(args: argparse.Namespace) -> dict:
             "text": args.text,
             "features": [int(f.strip()) for f in args.features.split(",")],
             "use_chat_template": args.use_chat_template,
+            "enable_thinking": args.enable_thinking,
         })
     elif args.mode == "feature_context":
         query.update({
@@ -1945,6 +2001,7 @@ def _query_from_args(args: argparse.Namespace) -> dict:
             "window": args.window,
             "max_contexts": args.max_contexts,
             "use_chat_template": args.use_chat_template,
+            "enable_thinking": args.enable_thinking,
         })
 
     return query
@@ -2034,6 +2091,8 @@ def main():
     sp.add_argument("--feature", "-f", type=int, required=True, help="Feature index")
     sp.add_argument("--prompt", default="Today, I want to talk about")
     sp.add_argument("--use-chat-template", action="store_true", default=False)
+    sp.add_argument("--enable-thinking", action="store_true", default=False,
+                    help="Pass enable_thinking=true into the tokenizer chat template")
     sp.add_argument("--top-p", type=float, default=0.9, help="Top-p sampling (default: 0.9)")
     sp.set_defaults(func=cmd_steer)
 
@@ -2120,6 +2179,8 @@ def main():
     sp.add_argument("--scan-max", type=float, default=5.0)
     sp.add_argument("--scan-steps", type=int, default=11)
     sp.add_argument("--use-chat-template", action="store_true", default=False)
+    sp.add_argument("--enable-thinking", action="store_true", default=False,
+                    help="Pass enable_thinking=true into the tokenizer chat template")
     sp.set_defaults(func=lambda a: _cli_scan_individual(a))
 
     # ── top_activating ──
@@ -2127,7 +2188,8 @@ def main():
                         help="Find vocabulary tokens most aligned with a feature direction")
     add_common(sp)
     sp.add_argument("--feature", "-f", type=int, required=True, help="Feature index")
-    sp.add_argument("--top-k", type=int, default=50, help="Number of tokens to return")
+    sp.add_argument("--top-k", type=int, default=None,
+                    help="Number of tokens to return (default: SAE training k from checkpoint, else 32)")
     sp.set_defaults(func=cmd_top_activating)
 
     # ── feature_activations ──
@@ -2138,6 +2200,8 @@ def main():
     sp.add_argument("--features", "-f", required=True,
                     help="Comma-separated feature IDs")
     sp.add_argument("--use-chat-template", action="store_true", default=False)
+    sp.add_argument("--enable-thinking", action="store_true", default=False,
+                    help="Pass enable_thinking=true into the tokenizer chat template")
     sp.set_defaults(func=lambda a: _cli_feature_activations(a))
 
     # ── feature_context ──
@@ -2153,6 +2217,8 @@ def main():
     sp.add_argument("--max-contexts", type=int, default=20,
                     help="Max firing contexts to return")
     sp.add_argument("--use-chat-template", action="store_true", default=False)
+    sp.add_argument("--enable-thinking", action="store_true", default=False,
+                    help="Pass enable_thinking=true into the tokenizer chat template")
     sp.set_defaults(func=cmd_feature_context)
 
     # ── Parse ──
