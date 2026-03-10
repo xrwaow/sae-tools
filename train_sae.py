@@ -14,14 +14,17 @@ Needs (if not already installed):
 """
 
 import gc
+import json
 import os
+import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from dataclasses import dataclass, asdict
-from typing import Literal
+from typing import Any, Iterable, Literal
 
 import wandb
 from datasets import load_dataset
@@ -35,6 +38,25 @@ torch.set_float32_matmul_precision("high")
 VRAM_SAFETY_FRAC = 0.90
 VRAM_RESERVE_BYTES = 2 * 1024**3
 COLLECTION_WORKSPACE_BYTES = 2 * 1024**3
+LOG_DIR = Path("logs")
+CHECKPOINT_DIR = Path("checkpoints")
+
+METRIC_DIRECTIONS = {
+    "loss": "down",
+    "aux": "down",
+    "ev": "up",
+    "cos": "up",
+    "gnorm": "down",
+    "enc": "down",
+}
+METRIC_EVENT_FIELDS = {
+    "loss": "recon_loss",
+    "aux": "aux_loss",
+    "ev": "explained_var",
+    "cos": "cos_sim",
+    "gnorm": "grad_norm",
+    "enc": "enc_norm",
+}
 
 
 # ──────────────────────────────────────────────
@@ -89,7 +111,7 @@ class TrainConfig:
     # ── Logging ──────────────────────────────
     wandb_project: str = "sae-qwen35"
     wandb_name: str | None = None
-    log_every: int = 50
+    log_cycle: int = 4
     hist_every: int = 500            # feature-frequency histogram interval
     save_every: int = 5000
 
@@ -355,6 +377,323 @@ def checkpoint_stem(cfg: TrainConfig) -> str:
     return f"{model_name}_sae_L{cfg.hook_layer}_{cfg.hook_point}"
 
 
+def normalize_log_component(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
+
+
+def log_prefix(cfg: TrainConfig, run_name: str) -> str:
+    return f"{normalize_log_component(checkpoint_stem(cfg))}__{normalize_log_component(run_name)}"
+
+
+def build_log_path(cfg: TrainConfig, run_name: str) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    return LOG_DIR / f"{log_prefix(cfg, run_name)}_{stamp}.jsonl"
+
+
+def checkpoint_path(cfg: TrainConfig, suffix: str) -> Path:
+    return CHECKPOINT_DIR / f"{checkpoint_stem(cfg)}_{suffix}.pt"
+
+
+def resolve_resume_path(path: str | None) -> str | None:
+    if path is None:
+        return None
+    original = Path(path)
+    if original.exists():
+        return str(original)
+    if not original.is_absolute():
+        candidate = CHECKPOINT_DIR / original.name
+        if candidate.exists():
+            return str(candidate)
+    return str(original)
+
+
+def _json_default(value: Any):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, torch.dtype):
+        return str(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+class JsonEventLogger:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8")
+
+    def log(self, event: str, **payload: Any) -> None:
+        record = {"event": event, "time": time.time(), **payload}
+        self._fh.write(json.dumps(record, sort_keys=True, default=_json_default))
+        self._fh.write("\n")
+        self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+def iter_log_records(path: Path) -> Iterable[dict[str, Any]]:
+    try:
+        if path.suffix == ".jsonl":
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(record, dict):
+                        yield record
+            return
+
+        if path.suffix == ".json":
+            with path.open("r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if isinstance(payload, list):
+                for record in payload:
+                    if isinstance(record, dict):
+                        yield record
+            elif isinstance(payload, dict):
+                events = payload.get("events")
+                if isinstance(events, list):
+                    for record in events:
+                        if isinstance(record, dict):
+                            yield record
+    except OSError:
+        return
+
+
+def parse_metric_bounds(payload: dict[str, Any] | None) -> dict[str, dict[str, float]]:
+    if not isinstance(payload, dict):
+        return {}
+
+    parsed: dict[str, dict[str, float]] = {}
+    if payload and all(isinstance(value, dict) for value in payload.values()):
+        for metric, bounds in payload.items():
+            if not isinstance(bounds, dict):
+                continue
+            start = bounds.get("start")
+            min_value = bounds.get("min")
+            max_value = bounds.get("max")
+            if all(isinstance(v, (int, float)) for v in (start, min_value, max_value)):
+                parsed[metric] = {
+                    "start": float(start),
+                    "min": float(min_value),
+                    "max": float(max_value),
+                }
+        return parsed
+
+    for key, value in payload.items():
+        if not isinstance(value, (int, float)):
+            continue
+        for suffix in ("_start", "_min", "_max"):
+            if key.endswith(suffix):
+                metric = key[: -len(suffix)]
+                parsed.setdefault(metric, {})[suffix[1:]] = float(value)
+                break
+
+    return {
+        metric: bounds
+        for metric, bounds in parsed.items()
+        if {"start", "min", "max"}.issubset(bounds)
+    }
+
+
+def flatten_metric_bounds(bounds: dict[str, dict[str, float]]) -> dict[str, float]:
+    flat: dict[str, float] = {}
+    for metric, metric_bounds in bounds.items():
+        flat[f"{metric}_start"] = float(metric_bounds["start"])
+        flat[f"{metric}_min"] = float(metric_bounds["min"])
+        flat[f"{metric}_max"] = float(metric_bounds["max"])
+    return flat
+
+
+def merge_metric_bounds(
+    current: dict[str, dict[str, float]],
+    incoming: dict[str, dict[str, float]],
+) -> dict[str, dict[str, float]]:
+    for metric, bounds in incoming.items():
+        if metric not in current:
+            current[metric] = bounds.copy()
+            continue
+        current_bounds = current[metric]
+        current_bounds["min"] = min(current_bounds["min"], bounds["min"])
+        current_bounds["max"] = max(current_bounds["max"], bounds["max"])
+        current_bounds["start"] = bounds["start"]
+    return current
+
+
+def update_metric_bounds(
+    current: dict[str, dict[str, float]],
+    metrics: dict[str, float],
+) -> dict[str, dict[str, float]]:
+    for metric, value in metrics.items():
+        value = float(value)
+        if metric not in current:
+            current[metric] = {"start": value, "min": value, "max": value}
+            continue
+        current[metric]["min"] = min(current[metric]["min"], value)
+        current[metric]["max"] = max(current[metric]["max"], value)
+    return current
+
+
+def load_metric_bounds_from_logs(cfg: TrainConfig, run_name: str) -> tuple[dict[str, dict[str, float]], int]:
+    prefix = log_prefix(cfg, run_name)
+    bounds: dict[str, dict[str, float]] = {}
+    matched_logs = 0
+    if not LOG_DIR.exists():
+        return bounds, matched_logs
+
+    for pattern in (f"{prefix}_*.jsonl", f"{prefix}_*.json"):
+        for path in sorted(LOG_DIR.glob(pattern)):
+            matched_logs += 1
+            for record in iter_log_records(path):
+                if record.get("event") != "train_log":
+                    continue
+                record_bounds = parse_metric_bounds(record.get("metric_bounds"))
+                if record_bounds:
+                    merge_metric_bounds(bounds, record_bounds)
+                    continue
+                metrics = {
+                    metric: float(record[field])
+                    for metric, field in METRIC_EVENT_FIELDS.items()
+                    if isinstance(record.get(field), (int, float))
+                }
+                update_metric_bounds(bounds, metrics)
+
+    return bounds, matched_logs
+
+
+def metric_progress(value: float, bounds: dict[str, float], direction: str) -> float:
+    start = bounds["start"]
+    min_value = bounds["min"]
+    max_value = bounds["max"]
+
+    if direction == "down":
+        if value <= start:
+            span = start - min_value
+            return (start - value) / span if span > 1e-12 else 0.0
+        span = max_value - start
+        return -((value - start) / span) if span > 1e-12 else -1.0
+
+    if value >= start:
+        span = max_value - start
+        return (value - start) / span if span > 1e-12 else 0.0
+    span = start - min_value
+    return -((start - value) / span) if span > 1e-12 else -1.0
+
+
+def metric_color(metric: str, value: float, bounds: dict[str, dict[str, float]]) -> str:
+    metric_bounds = bounds.get(metric)
+    if metric_bounds is None:
+        return fmt.MUTED
+    progress = metric_progress(value, metric_bounds, METRIC_DIRECTIONS[metric])
+    if progress >= 0.6:
+        return fmt.OK
+    if progress >= 0.2:
+        return fmt.WARN
+    return fmt.ERR
+
+
+def metric_delta_percent(metric: str, value: float, bounds: dict[str, dict[str, float]]) -> float | None:
+    metric_bounds = bounds.get(metric)
+    if metric_bounds is None:
+        return None
+    start = metric_bounds["start"]
+    if abs(start) < 1e-12:
+        return None
+    return 100.0 * (value - start) / abs(start)
+
+
+def metric_value_text(
+    metric: str,
+    value: float,
+    bounds: dict[str, dict[str, float]],
+    fmt_spec: str,
+) -> str:
+    color = metric_color(metric, value, bounds)
+    delta_pct = metric_delta_percent(metric, value, bounds)
+    value_text = f"{color}{format(value, fmt_spec)}{fmt.RESET}"
+    if delta_pct is None:
+        return value_text
+    return f"{value_text} {fmt.MUTED}{delta_pct:+.1f}%{fmt.RESET}"
+
+
+def ensure_metric_starts(
+    bounds: dict[str, dict[str, float]],
+    metrics: dict[str, float],
+    initialized: set[str],
+) -> None:
+    for metric, value in metrics.items():
+        value = float(value)
+        if metric in initialized:
+            continue
+        if metric not in bounds:
+            bounds[metric] = {"start": value, "min": value, "max": value}
+        else:
+            bounds[metric]["start"] = value
+            bounds[metric]["min"] = min(bounds[metric]["min"], value)
+            bounds[metric]["max"] = max(bounds[metric]["max"], value)
+        initialized.add(metric)
+
+
+def print_run_overview(
+    cfg: TrainConfig,
+    run_name: str,
+    log_path: Path,
+    total_steps: int,
+    start_step: int,
+    steps_per_buffer: int,
+    aux_k_eff: int,
+    resume_path: str | None,
+) -> None:
+    fmt.header_box("SAE training", run_name)
+    fmt.section("run")
+    fmt.kv("model", cfg.model_id)
+    fmt.kv("hook", f"L{cfg.hook_layer} {cfg.hook_point}")
+    fmt.kv("SAE", f"{cfg.d_model} -> {cfg.d_sae}  (x{cfg.expansion}, k={cfg.k})")
+    fmt.kv("json log", str(log_path))
+    fmt.kv("checkpoints", str(CHECKPOINT_DIR))
+
+    fmt.section("schedule")
+    fmt.kv("steps", f"{total_steps:,}")
+    fmt.kv("starting step", f"{start_step:,}")
+    fmt.kv("warmup", f"{cfg.warmup_steps:,} steps")
+    fmt.kv("steps / refill", f"~{steps_per_buffer:,}")
+    fmt.kv("logs / cycle", str(cfg.log_cycle))
+    fmt.kv("save every", f"{cfg.save_every:,} steps")
+    if cfg.aux_k_coeff > 0:
+        fmt.kv("aux-k", f"k_aux={aux_k_eff}, coeff={cfg.aux_k_coeff}")
+    else:
+        fmt.kv("aux-k", "disabled")
+    if resume_path is not None:
+        fmt.kv("resume", resume_path)
+    print()
+
+
+def build_cycle_log_targets(step: int, cycle_steps: int, log_cycle: int) -> list[int]:
+    if cycle_steps <= 0:
+        return []
+    target_count = max(1, min(log_cycle, cycle_steps))
+    cycle_end = step + cycle_steps
+    targets: list[int] = []
+    for idx in range(1, target_count + 1):
+        target = step + max(1, round(idx * cycle_steps / target_count))
+        target = min(target, cycle_end)
+        if not targets or target > targets[-1]:
+            targets.append(target)
+    if targets[-1] != cycle_end:
+        targets[-1] = cycle_end
+    return targets
+
+
+def cycle_eta_text(steps_left: int, steps_per_sec: float) -> str:
+    if steps_left <= 0 or steps_per_sec <= 0:
+        return "—"
+    return fmt.format_duration(steps_left / steps_per_sec)
+
+
 def build_checkpoint(
     cfg: TrainConfig,
     step: int,
@@ -378,6 +717,7 @@ def build_checkpoint(
 
 
 def save_checkpoint(path: str, payload: dict) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, path)
     print(f"  ↳ saved {path}")
 
@@ -665,11 +1005,15 @@ class ActivationStore:
         elapsed = max(time.time() - t0, 1e-6)
         shown = min(done, total)
         rate = done / elapsed
+        eta = (total - shown) / rate if rate > 0 else 0.0
         print(
-            f"\r  refill {self.refill_count + 1:>3d} "
+            f"\r\033[K{fmt.HEADER}{fmt.BOLD}── cycle collect {self.refill_count + 1}{fmt.RESET} "
             f"{fmt.bar(shown, total, 24)} "
             f"{shown:>8,}/{total:,} acts  "
-            f"{fmt.MUTED}{rate:>8,.0f} act/s  {human_bytes(shown * self.activation_bytes)}{fmt.RESET}",
+            f"{fmt.MUTED}{rate:>8,.0f} act/s  "
+            f"elapsed {fmt.format_duration(elapsed)}  "
+            f"eta {fmt.format_duration(eta)}  "
+            f"{human_bytes(shown * self.activation_bytes)}{fmt.RESET}\033[K",
             end="",
             flush=True,
         )
@@ -711,6 +1055,14 @@ class ActivationStore:
         self.refill_count += 1
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elapsed = time.time() - refill_t0
+        return {
+            "elapsed_s": elapsed,
+            "acts": self.num_buffered,
+            "act_rate": self.num_buffered / max(elapsed, 1e-6),
+            "llm_tokens_seen": self.tokens_seen,
+            "refill": self.refill_count,
+        }
 
     # ── get batch ────────────────────────────
 
@@ -766,6 +1118,9 @@ def train(cfg: TrainConfig):
     run_name = cfg.wandb_name or (
         f"L{cfg.hook_layer}_{cfg.hook_point}_x{cfg.expansion}_k{cfg.k}"
     )
+    cfg.resume_from = resolve_resume_path(cfg.resume_from)
+    log_path = build_log_path(cfg, run_name)
+    json_logger = JsonEventLogger(log_path)
     wandb.init(
         project=cfg.wandb_project,
         name=run_name,
@@ -779,6 +1134,11 @@ def train(cfg: TrainConfig):
     feature_acts = None
     dead_window_steps = 0
     last_refill = 0
+    history_bounds, history_log_count = load_metric_bounds_from_logs(cfg, run_name)
+    metric_bounds = {metric: bounds.copy() for metric, bounds in history_bounds.items()}
+    metric_start_initialized = set(metric_bounds) if cfg.resume_from is not None else set()
+    del history_bounds
+    gc.collect()
 
     def enter_collection_phase(model, sae, optimizer):
         move_module(sae, "cpu")
@@ -806,6 +1166,7 @@ def train(cfg: TrainConfig):
 
         memory_plan = estimate_memory_plan(model_cfg, cfg)
         print_memory_plan(memory_plan, cfg)
+        json_logger.log("memory_plan", plan=memory_plan)
 
         full_attn_layers = full_attn_layers_from_config(model_cfg)
 
@@ -814,6 +1175,7 @@ def train(cfg: TrainConfig):
         runtime_llm_bytes = calibrate_collection_llm_bytes(model, cfg)
         apply_runtime_memory_calibration(memory_plan, cfg, runtime_llm_bytes)
         print_runtime_calibration(memory_plan)
+        json_logger.log("runtime_calibration", plan=memory_plan)
 
         # ── SAE ──────────────────────────────────
         raw_sae = SparseAutoencoder(cfg).to("cpu")
@@ -833,6 +1195,15 @@ def train(cfg: TrainConfig):
         dead_window_steps = 0
         aux_k_eff = cfg.aux_k or cfg.k        # 0 → same as k
         start_step = 0
+
+        json_logger.log(
+            "run_start",
+            cfg={**asdict(cfg), "d_sae": cfg.d_sae},
+            run_name=run_name,
+            log_path=log_path,
+            history_logs=history_log_count,
+            history_metric_bounds=flatten_metric_bounds(metric_bounds),
+        )
 
         if cfg.resume_from is not None:
             print(f"Resuming from {cfg.resume_from} …")
@@ -860,20 +1231,40 @@ def train(cfg: TrainConfig):
         step = start_step
 
         steps_per_buffer = max(1, store.capacity // cfg.sae_batch_size)
-        print(f"Training for {cfg.total_tokens // cfg.sae_batch_size:,} steps  ({cfg.total_tokens:,} tokens)")
-        print(f"  buffer cycle every ~{steps_per_buffer} steps")
-        if start_step > 0:
-            print(f"  starting at step {start_step:,} ({100 * start_step / (cfg.total_tokens // cfg.sae_batch_size):.1f}%)")
-        if cfg.aux_k_coeff > 0:
-            print(f"  aux-k loss: k_aux={aux_k_eff}, coeff={cfg.aux_k_coeff}")
-
-        acc_recon = acc_aux = acc_l0 = acc_ev = acc_cos = 0.0
-        t0 = time.time()
         total_steps = cfg.total_tokens // cfg.sae_batch_size
+        print_run_overview(
+            cfg,
+            run_name,
+            log_path,
+            total_steps,
+            start_step,
+            steps_per_buffer,
+            aux_k_eff,
+            cfg.resume_from,
+        )
+
+        acc_recon = acc_aux = acc_ev = acc_cos = 0.0
+        acc_count = 0
+        t0 = time.time()
+        last_log_time = t0
 
         while step < total_steps:
+            remaining_steps = total_steps - step
+            cycle_steps = min(steps_per_buffer, remaining_steps)
+            cycle_log_targets = build_cycle_log_targets(step, cycle_steps, cfg.log_cycle)
+            cycle_log_idx = 0
+            json_logger.log(
+                "refill_start",
+                refill=store.refill_count + 1,
+                steps_remaining=remaining_steps,
+                buffer_target=store.capacity,
+            )
             enter_collection_phase(model, raw_sae, opt)
-            store.refill()
+            refill_stats = store.refill()
+            last_refill = store.refill_count
+            json_logger.log("refill_complete", **refill_stats)
+
+            fmt.kv("collection time", fmt.format_duration(refill_stats["elapsed_s"]))
             enter_training_phase(model, raw_sae, opt)
 
             while step < total_steps and store.has_next_batch():
@@ -924,7 +1315,6 @@ def train(cfg: TrainConfig):
 
                 with torch.no_grad():
                     loss_val = recon_loss.item()
-                    l0 = (acts > 0).float().sum(-1).mean().item()
                     x_var = (x - x.mean(0)).pow(2).sum(-1).mean().item()
                     ev = 1.0 - loss_val / (x_var + 1e-8)
                     cos = F.cosine_similarity(x, x_hat, dim=-1).mean().item()
@@ -934,28 +1324,44 @@ def train(cfg: TrainConfig):
 
                 acc_recon += loss_val
                 acc_aux += aux_loss_val
-                acc_l0 += l0
                 acc_ev += ev
                 acc_cos += cos
+                acc_count += 1
                 step = current_step
 
-                if step % cfg.log_every == 0:
-                    n = cfg.log_every
-                    elapsed = time.time() - t0
+                should_log = cycle_log_idx < len(cycle_log_targets) and step >= cycle_log_targets[cycle_log_idx]
+                if should_log:
+                    n = max(acc_count, 1)
+                    now = time.time()
+                    elapsed = now - t0
                     completed_steps = max(step - start_step, 1)
                     steps_s = completed_steps / elapsed
-                    toks_s = completed_steps * cfg.sae_batch_size / elapsed
+                    toks_s = steps_s * cfg.sae_batch_size
+                    interval_iter_s = (now - last_log_time) / n
+                    last_log_time = now
 
                     acc_recon_print = acc_recon
                     acc_aux_print = acc_aux
-                    acc_l0_print = acc_l0
                     acc_ev_print = acc_ev
                     acc_cos_print = acc_cos
+
+                    loss_val_avg = acc_recon_print / n
+                    aux_val_avg = acc_aux_print / n
+                    ev_val = acc_ev_print / n
+                    cos_val = acc_cos_print / n
+
+                    metrics_for_bounds = {
+                        "loss": loss_val_avg,
+                        "ev": ev_val,
+                        "cos": cos_val,
+                        "gnorm": grad_norm,
+                    }
+                    if cfg.aux_k_coeff > 0:
+                        metrics_for_bounds["aux"] = aux_val_avg
 
                     log_dict = {
                         "train/recon_loss":      acc_recon / n,
                         "train/aux_loss":        acc_aux / n,
-                        "train/l0":              acc_l0 / n,
                         "train/explained_var":   acc_ev / n,
                         "train/cos_sim":         acc_cos / n,
                         "train/grad_norm":       grad_norm,
@@ -973,41 +1379,51 @@ def train(cfg: TrainConfig):
                         log_dict["weights/dec_norm_mean"] = dec_norms.mean().item()
                         log_dict["weights/dec_norm_max"]  = dec_norms.max().item()
                         log_dict["weights/enc_norm_mean"] = raw_sae.W_enc.norm(dim=0).mean().item()
+                    metrics_for_bounds["enc"] = log_dict["weights/enc_norm_mean"]
+                    ensure_metric_starts(metric_bounds, metrics_for_bounds, metric_start_initialized)
+                    update_metric_bounds(metric_bounds, metrics_for_bounds)
 
                     wandb.log(log_dict, step=step)
-
-                    G = fmt.OK
-                    R = fmt.ERR
-                    Y = fmt.WARN
-                    D = fmt.MUTED
-                    RST = fmt.RESET
-
-                    ev_val = acc_ev_print / n
-                    cos_val = acc_cos_print / n
-                    loss_val_avg = acc_recon_print / n
-                    aux_val_avg = acc_aux_print / n
                     enc_nm = log_dict["weights/enc_norm_mean"]
+                    eta_s = (total_steps - step) / steps_s if steps_s > 0 else 0.0
+                    cycle_steps_left = min(store.steps_available(), total_steps - step)
+                    cycle_eta_s = cycle_steps_left / steps_s if steps_s > 0 else 0.0
 
-                    lc = G if loss_val_avg < 2.0 else (R if loss_val_avg > 4.0 else Y)
-                    ec = G if ev_val > 0.5 else (R if ev_val < 0 else Y)
-                    cc = G if cos_val > 0.8 else (R if cos_val < 0.5 else Y)
-                    gc = G if grad_norm < 0.2 else (R if grad_norm > 1.0 else Y)
-                    enc_c = G if enc_nm < 1.5 else (R if enc_nm > 3.0 else Y)
-
-                    ev_str = f"{ev_val:+.3f}"
-                    aux_str = f"aux {Y}{aux_val_avg:.4f}{RST} | " if cfg.aux_k_coeff > 0 else ""
-                    print(
-                        f"step {step:7d}/{total_steps} | "
-                        f"loss {lc}{loss_val_avg:.4f}{RST} | "
-                        f"{aux_str}"
-                        f"EV {ec}{ev_str:>7s}{RST} | "
-                        f"L0 {acc_l0_print/n:.1f}/{cfg.k} | "
-                        f"cos {cc}{cos_val:.3f}{RST} | "
-                        f"gnorm {gc}{grad_norm:.2f}{RST} | "
-                        f"enc {enc_c}{enc_nm:.2f}{RST} | "
-                        f"{D}{toks_s:,.0f} tok/s{RST}"
+                    json_logger.log(
+                        "train_log",
+                        step=step,
+                        elapsed_s=elapsed,
+                        iter_s=interval_iter_s,
+                        eta_s=eta_s,
+                        cycle_eta_s=cycle_eta_s,
+                        steps_per_sec=steps_s,
+                        tokens_per_sec=steps_s * cfg.sae_batch_size,
+                        llm_tokens_seen=store.tokens_seen,
+                        recon_loss=loss_val_avg,
+                        aux_loss=aux_val_avg,
+                        explained_var=ev_val,
+                        cos_sim=cos_val,
+                        grad_norm=grad_norm,
+                        enc_norm=enc_nm,
+                        metric_bounds=flatten_metric_bounds(metric_bounds),
                     )
-                    acc_recon = acc_aux = acc_l0 = acc_ev = acc_cos = 0.0
+
+                    aux_str = ""
+                    if cfg.aux_k_coeff > 0:
+                        aux_str = f"aux {metric_value_text('aux', aux_val_avg, metric_bounds, '.4f')} | "
+                    print(
+                        f"step {step:7d}/{total_steps}  "
+                        f"{fmt.MUTED}{100 * step / total_steps:5.1f}%{fmt.RESET} | "
+                        f"  loss {metric_value_text('loss', loss_val_avg, metric_bounds, '.4f')} | "
+                        f"{aux_str}"
+                        f"EV {metric_value_text('ev', ev_val, metric_bounds, '+.3f')} | "
+                        f"cos {metric_value_text('cos', cos_val, metric_bounds, '.3f')} | "
+                        f"gnorm {metric_value_text('gnorm', grad_norm, metric_bounds, '.2f')} | "
+                        f"enc {metric_value_text('enc', enc_nm, metric_bounds, '.2f')}"
+                    )
+                    acc_recon = acc_aux = acc_ev = acc_cos = 0.0
+                    acc_count = 0
+                    cycle_log_idx += 1
 
                 if step % cfg.hist_every == 0:
                     with torch.no_grad():
@@ -1019,9 +1435,9 @@ def train(cfg: TrainConfig):
                             }, step=step)
 
                 if step % cfg.save_every == 0:
-                    ckpt_path = f"{checkpoint_stem(cfg)}_step{step}.pt"
+                    ckpt_path = checkpoint_path(cfg, f"step{step}")
                     save_checkpoint(
-                        ckpt_path,
+                        str(ckpt_path),
                         build_checkpoint(
                             cfg,
                             step,
@@ -1033,6 +1449,7 @@ def train(cfg: TrainConfig):
                             last_refill,
                         ),
                     )
+                    json_logger.log("checkpoint_saved", step=step, path=ckpt_path)
 
             if dead_window_steps > 0:
                 with torch.no_grad():
@@ -1059,12 +1476,22 @@ def train(cfg: TrainConfig):
                         f"ultra-low: {uc}{ultra_low:.1%}{RST} | "
                         f"(window: {dead_window_steps} steps)"
                     )
+                    json_logger.log(
+                        "feature_window",
+                        step=step,
+                        dead_frac=dead_frac,
+                        ultra_low_frac=ultra_low,
+                        mean_freq=freq.mean().item(),
+                        median_freq=freq.median().item(),
+                        window_steps=dead_window_steps,
+                    )
 
             feature_acts.zero_()
             dead_window_steps = 0
             store.zero_buffer()
 
-        final_path = f"sae_L{cfg.hook_layer}_{cfg.hook_point}_final.pt"
+        final_path = checkpoint_path(cfg, "final")
+        final_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({
             "step": total_steps,
             "cfg": cfg,
@@ -1075,11 +1502,19 @@ def train(cfg: TrainConfig):
         print(f"\nDone - {total_steps:,} steps in {elapsed/60:.1f} min")
         print(f"  LLM tokens seen: {store.tokens_seen:,}")
         print(f"  Saved: {final_path}")
+        json_logger.log(
+            "run_complete",
+            step=total_steps,
+            elapsed_s=elapsed,
+            llm_tokens_seen=store.tokens_seen,
+            final_path=final_path,
+            metric_bounds=flatten_metric_bounds(metric_bounds),
+        )
     except KeyboardInterrupt:
         if raw_sae is not None and opt is not None and store is not None and feature_acts is not None:
-            interrupt_path = f"{checkpoint_stem(cfg)}_interrupt_step{current_step}.pt"
+            interrupt_path = checkpoint_path(cfg, f"interrupt_step{current_step}")
             save_checkpoint(
-                interrupt_path,
+                str(interrupt_path),
                 build_checkpoint(
                     cfg,
                     current_step,
@@ -1091,12 +1526,14 @@ def train(cfg: TrainConfig):
                     last_refill,
                 ),
             )
+            json_logger.log("run_interrupted", step=current_step, path=interrupt_path)
             print(f"\nInterrupted at step {current_step:,}. Resume with resume_from={interrupt_path!r}")
         else:
             print("\nInterrupted before trainer state was ready.")
     finally:
         if store is not None:
             store.close()
+        json_logger.close()
         wandb.finish()
 
 
@@ -1122,10 +1559,8 @@ if __name__ == "__main__":
         lr=3e-4,
         warmup_steps=1000,
         sae_batch_size=4096,
-        #sae_batch_size=8192,
-        #total_tokens=32_000_000,
         total_tokens=64_000_000,
-        resume_from=None,
+        resume_from="checkpoints/Qwen3.5-9B_sae_L16_resid_post_interrupt_step8479.pt",
         llm_load_in_8bit=True,
         llm_quant_type="int8_weight_only",
 
@@ -1134,7 +1569,7 @@ if __name__ == "__main__":
         model_batch_size=8, # 4
         #max_seq_len=512,
         max_seq_len=2048,
-        buffer_size=524_288, #1_048_576, # either that or whathever you can fit
+        buffer_size=1_048_576, #524_288, #1_048_576, # either that or whathever you can fit
 
         # Dataset
         dataset_name="timaeus/dsir-pile-1m-2",#"jannikbrinkmann/pile-100k",
@@ -1142,7 +1577,7 @@ if __name__ == "__main__":
 
         # Logging
         wandb_project="sae-qwen35-9b",
-        log_every=50,
+        log_cycle=4,
         hist_every=500,
         save_every=5000,
 

@@ -110,6 +110,18 @@ def pct(a: int, b: int) -> str:
     return f"{100 * a / b:.1f}%" if b else "—"
 
 
+def format_duration(seconds: float) -> str:
+    """Format a duration in a compact human-readable form."""
+    total_seconds = max(int(seconds), 0)
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
 def section(title: str, width: int = 62) -> None:
     """Print a coloured section divider."""
     pad = width - display_width(title) - 4

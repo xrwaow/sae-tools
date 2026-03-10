@@ -44,7 +44,7 @@ import cli_formatting as fmt
 
 BASE = "http://localhost:8000"
 TIMEOUT = 300
-BATCH_SIZE = 512 # 256  # features per /steer_batch call — tune to your GPU VRAM / speed
+BATCH_SIZE = 1#8#64#128#256#512 # 256  # features per /steer_batch call — tune to your GPU VRAM / speed
 
 
 # ─── API helpers ──────────────────────────────
